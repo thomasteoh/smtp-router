@@ -5,6 +5,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>smtp-router admin</title>
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
 <script>
 // Apply saved/manual theme before first paint to avoid a flash of the wrong theme.
 (function () {
@@ -19,16 +23,21 @@
 /* Light theme (default) */
 :root {
   color-scheme: light dark;
-  --bg: #fafafa;
-  --card-bg: #ffffff;
-  --text: #1a2027;
-  --muted: #4b5563;
-  --border: #c7cdd5;
-  --hover: #e6e8eb;
-  --ok: #1f7a2e;
-  --ok-bg: #d9f2dd;
-  --err: #b3261e;
-  --err-bg: #fbe3e1;
+  --bg: {{.Brand.Paper}};
+  --card-bg: #FFFFFF;
+  --text: {{.Brand.Ink}};
+  --muted: #5C5A66;
+  --border: #E3DDD2;
+  --hover: #F2EDE4;
+  --ok: #2E9E5B;
+  --ok-bg: #E9F6EC;
+  --err: #C0392B;
+  --err-bg: #FBE3E1;
+  --accent: {{.Brand.Colour}};
+  --accent-deep: #1D5F53;
+  --accent-soft: #E3EFEC;
+  --serif: 'Source Serif 4', Georgia, serif;
+  --sans: 'Inter', system-ui, sans-serif;
 }
 /* Dark theme: auto via prefers-color-scheme (only when no manual choice), manual via .dark on <html> */
 @media (prefers-color-scheme: dark) {
@@ -54,6 +63,8 @@ input::placeholder, textarea::placeholder { color: var(--muted); }
 select { background: var(--card-bg); color: var(--text); }
 button { padding: 0.45rem 0.9rem; border-radius: 5px; border: 1px solid var(--border); background: var(--card-bg); color: var(--text); cursor: pointer; }
 button:hover { background: var(--hover); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.primary:hover { background: var(--accent-deep); }
 button.danger { background: var(--err-bg); color: var(--err); border-color: var(--err); }
 .row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin-bottom: 0.5rem; }
 table { width: 100%; border-collapse: collapse; margin-top: 0.5rem; color: var(--text); }
@@ -71,9 +82,13 @@ pre { background: var(--bg); color: var(--text); padding: 0.6rem; border-radius:
 </head>
 <body>
 <header>
-  <div>
-    <h1>smtp-router admin</h1>
-    <small>signed in as <strong>{{.Email}}</strong> ({{.Name}})</small>
+  <div style="display:flex;align-items:center;gap:0.6rem;">
+    {{if .Brand.LogoEnabled}}<img src="/logo.svg" alt="harmonicr" style="height:28px;width:28px;">{{end}}
+    <div>
+      <h1 style="font-family:var(--serif);">{{.Brand.Name}}</h1>
+      {{if .Brand.Tagline}}<small>{{.Brand.Tagline}}</small>{{end}}
+      <small>signed in as <strong>{{.Email}}</strong> ({{.Name}})</small>
+    </div>
   </div>
   <nav><a href="/">reload</a> <a href="/logout">logout</a> <button id="themeBtn" onclick="toggleTheme()" title="toggle light/dark">theme</button></nav>
 </header>

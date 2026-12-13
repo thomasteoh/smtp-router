@@ -8,7 +8,7 @@ import (
 	"io/fs"
 )
 
-//go:embed index.html
+//go:embed index.html logo.svg favicon.png
 var assets embed.FS
 
 // FS returns the embedded admin UI file system.

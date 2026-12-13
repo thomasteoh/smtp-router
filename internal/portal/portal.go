@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"html/template"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thomasteoh/smtp-router/internal/config"
 	"github.com/thomasteoh/smtp-router/web"
 	"golang.org/x/oauth2"
 )
@@ -29,6 +31,9 @@ type Config struct {
 	Scopes       []string
 	AdminRole    string
 	RedirectURL  string
+	// Brand is the configurable UI branding. Optional; empty falls back to
+	// the embedded defaults (web palette, harmonicr mark).
+	Brand config.Brand
 }
 
 // session is a signed-in admin session. The access token is stored so the
@@ -65,6 +70,7 @@ type Portal struct {
 	mu       sync.Mutex
 	sessions map[string]session
 	states   map[string]string // state -> "" (single-use)
+	brand    config.Brand
 }
 
 // New builds a Portal from the OIDC settings. The verifier is the router's own
@@ -97,6 +103,7 @@ func New(cfg Config, verifier Verifier) *Portal {
 		exchange:     oc.Exchange,
 		sessions:     map[string]session{},
 		states:       map[string]string{},
+		brand:        cfg.Brand,
 	}
 }
 
@@ -107,6 +114,8 @@ func (p *Portal) Handler() http.Handler {
 	mux.HandleFunc("GET /login", p.handleLogin)
 	mux.HandleFunc("GET /callback", p.handleCallback)
 	mux.HandleFunc("GET /logout", p.handleLogout)
+	mux.HandleFunc("GET /logo.svg", p.handleLogo)
+	mux.HandleFunc("GET /favicon.ico", p.handleFavicon)
 	return mux
 }
 
@@ -116,6 +125,8 @@ func (p *Portal) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /login", p.handleLogin)
 	mux.HandleFunc("GET /callback", p.handleCallback)
 	mux.HandleFunc("GET /logout", p.handleLogout)
+	mux.HandleFunc("GET /logo.svg", p.handleLogo)
+	mux.HandleFunc("GET /favicon.ico", p.handleFavicon)
 }
 
 // handlePortal serves the admin console at the site root, or redirects to
@@ -139,11 +150,13 @@ func (p *Portal) handlePortal(w http.ResponseWriter, r *http.Request) {
 		Name        string
 		Roles       []string
 		AccessToken string
+		Brand       config.Brand
 	}{
 		Email:       sess.email,
 		Name:        sess.name,
 		Roles:       sess.roles,
 		AccessToken: sess.accessToken,
+		Brand:       p.brand,
 	}
 	page := template.Must(template.New("index").Parse(string(web.IndexHTML())))
 	if err := page.ExecuteTemplate(w, "index", data); err != nil {
@@ -251,6 +264,22 @@ func (p *Portal) handleCallback(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   12 * 3600,
 	})
 	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+// handleLogo serves the embedded harmonicr logo (public, cached).
+func (p *Portal) handleLogo(w http.ResponseWriter, r *http.Request) {
+	b, _ := fs.ReadFile(web.FS(), "logo.svg")
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(b)
+}
+
+// handleFavicon serves the embedded harmonicr favicon (public, cached).
+func (p *Portal) handleFavicon(w http.ResponseWriter, r *http.Request) {
+	b, _ := fs.ReadFile(web.FS(), "favicon.png")
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(b)
 }
 
 // handleLogout clears the session cookie and drops the stored session, then

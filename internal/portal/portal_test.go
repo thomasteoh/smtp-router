@@ -6,7 +6,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/thomasteoh/smtp-router/internal/config"
 	"golang.org/x/oauth2"
 )
 
@@ -30,6 +32,35 @@ func newTestPortal() *Portal {
 		AdminRole:    "admin",
 		RedirectURL:  "https://smtp.harmonicr.com/callback",
 	}, fakeVerifier{})
+}
+
+// Brand is injected from config, never hardcoded: a custom brand changes the
+// wordmark and accent in the portal shell, and the logo is omitted when
+// disabled. A session is seeded so / renders the portal.
+func TestBrandConfigDriven(t *testing.T) {
+	p := newTestPortal()
+	p.brand = config.Brand{Name: "acme", Colour: "#123456", Paper: "#EEEEEE", Ink: "#111111", LogoEnabled: false}
+	// Seed a valid session.
+	p.mu.Lock()
+	p.sessions["tok"] = session{email: "a@b.c", name: "A", roles: []string{"admin"}, expiry: time.Now().Add(time.Hour)}
+	p.mu.Unlock()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/", nil)
+	req.AddCookie(&http.Cookie{Name: "smtp_router_sess", Value: "tok"})
+	p.Handler().ServeHTTP(rec, req)
+	body := rec.Body.String()
+	if !strings.Contains(body, "acme") {
+		t.Fatalf("wordmark not injected")
+	}
+	if !strings.Contains(body, "--bg: #EEEEEE") || !strings.Contains(body, "--text: #111111") {
+		t.Fatalf("paper/ink not injected")
+	}
+	if !strings.Contains(body, "--accent: #123456") {
+		t.Fatalf("colour not injected")
+	}
+	if strings.Contains(body, `src="/logo.svg"`) {
+		t.Fatalf("logo shown but LogoEnabled=false")
+	}
 }
 
 func TestPortalRedirectsWithoutSession(t *testing.T) {

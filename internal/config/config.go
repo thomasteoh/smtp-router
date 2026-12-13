@@ -100,6 +100,23 @@ type Config struct {
 	// DefaultRate applies when an account has no explicit Rate.
 	DefaultRate Rate  `json:"default_rate"`
 	Queue       Queue `json:"queue,omitempty"`
+
+	// Brand is the configurable UI branding. All fields optional; empty falls
+	// back to the embedded defaults. Colour is the primary accent; Accent is
+	// the secondary accent; Paper is the page background; Ink is the text.
+	Brand Brand `json:"brand,omitempty"`
+}
+
+// Brand is the configurable UI branding for the admin console.
+type Brand struct {
+	Name        string `json:"name,omitempty"`
+	Colour      string `json:"colour,omitempty"`
+	Accent      string `json:"accent,omitempty"`
+	Paper       string `json:"paper,omitempty"`
+	Ink         string `json:"ink,omitempty"`
+	LogoEnabled bool   `json:"logo_enabled"`
+	LogoURL     string `json:"logo_url,omitempty"`
+	Tagline     string `json:"tagline,omitempty"`
 }
 
 // Load reads the config from a JSON file at path. If path is empty it looks
@@ -137,6 +154,31 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("SMTP_ROUTER_DEFAULT_MONTH"); v != "" {
 		cfg.DefaultRate.Month = atoi(v)
+	}
+	// Brand (SMTP_ROUTER_BRAND_* env overrides; JSON file values win when set).
+	if v := os.Getenv("SMTP_ROUTER_BRAND_NAME"); v != "" {
+		cfg.Brand.Name = v
+	}
+	if v := os.Getenv("SMTP_ROUTER_BRAND_COLOUR"); v != "" {
+		cfg.Brand.Colour = v
+	}
+	if v := os.Getenv("SMTP_ROUTER_BRAND_ACCENT"); v != "" {
+		cfg.Brand.Accent = v
+	}
+	if v := os.Getenv("SMTP_ROUTER_BRAND_PAPER"); v != "" {
+		cfg.Brand.Paper = v
+	}
+	if v := os.Getenv("SMTP_ROUTER_BRAND_INK"); v != "" {
+		cfg.Brand.Ink = v
+	}
+	if v := os.Getenv("SMTP_ROUTER_BRAND_LOGO"); v != "" {
+		cfg.Brand.LogoEnabled = v == "true" || v == "1" || v == "yes"
+	}
+	if v := os.Getenv("SMTP_ROUTER_BRAND_LOGO_URL"); v != "" {
+		cfg.Brand.LogoURL = v
+	}
+	if v := os.Getenv("SMTP_ROUTER_BRAND_TAGLINE"); v != "" {
+		cfg.Brand.Tagline = v
 	}
 }
 

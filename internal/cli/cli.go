@@ -119,6 +119,7 @@ func Serve(cfgPath, addr, smtpAddr, dbPath string) error {
 			Scopes:       cfg.OIDC.Scopes,
 			AdminRole:    cfg.OIDC.AdminRole,
 			RedirectURL:  cfg.OIDC.RedirectURL,
+			Brand:        cfg.Brand,
 		}, ov))
 	}
 

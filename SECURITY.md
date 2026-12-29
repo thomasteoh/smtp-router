@@ -1,43 +1,23 @@
-# Security Policy
+# Security policy
 
 ## Supported versions
 
-The latest release on `main` is supported. Security fixes land on `main`
-first and are released from there.
+Fixes go into `main` and the next release. Older releases don't get patches.
 
-## Reporting a vulnerability
+## Report a vulnerability
 
-Please **do not** open a public GitHub issue for a security problem. Email
-the maintainer directly:
+Please don't open a public issue. Use **Report a vulnerability** on the repository's Security tab, which opens a private advisory with the maintainers.
 
-- **Thomas Teoh** — `thomas@awry.com.au`
-
-Include:
-
-- A description of the vulnerability and its impact.
-- The steps to reproduce, or a minimal proof-of-concept.
-- The affected versions.
-- Any suggested fix, if you have one.
-
-Please give us a reasonable time to respond before public disclosure. We
-acknowledge reports and aim to fix them promptly.
-
-## What this project guards against
-
-- **Header injection** — CR/LF in user-supplied values is rejected before any
-  MIME is built, so no header smuggling.
-- **Admin fail-open** — the admin API refuses requests when no token/OIDC is
-  configured (fails closed).
-- **Open relay** — only allowlisted `from` addresses may send; denylist
-  enforced; clients are bound to their `from` addresses.
-- **Credential handling** — upstream credentials live in the container
-  env/secret file, never returned to callers, never logged.
-- **Message privacy** — the audit log records metadata only, never content.
-- **Data race** — the provider map is mutex-guarded; `go test -race` runs in CI.
+Include the affected version, what an attacker can do, and the steps to reproduce it. A suggested fix is welcome too.
 
 ## Security model
 
-- `POST /send` is gated by per-client API keys (generated, stored hashed).
-- Admin endpoints are token-gated (fails closed) or OIDC role-gated.
-- Webhooks are HMAC-signed so receivers can verify authenticity.
-- The HTTP listener sets read/header/write/idle timeouts.
+**Who can send.** `POST /send` and the SMTP relay need a client API key. The router stores only the SHA-256 hash of each key. Keys are 256 random bits, so a fast hash is enough. A client with `allowed_from` set can only send from those addresses. The sender must also match the allowlist, not match the denylist, and have an account. An empty allowlist refuses everything.
+
+**Who can administer.** The admin API accepts the admin token, a console session, or a token from your OpenID Connect provider that was issued to this client and carries `admin_role`. The router won't start without an admin token, or with OIDC configured and no `admin_role`. Console sessions last 12 hours and live in memory, so a restart ends them. Removing someone's role at the identity provider doesn't end a session that's already open.
+
+**What is stored.** `config.json` holds provider credentials, webhook secrets and the OIDC client secret in plain text, with file mode 0600. The audit database holds sender addresses, client names and upstream error messages, which can quote recipient addresses. It doesn't hold message content. With the queue enabled, the queue database holds the content of each message until the job finishes, then deletes it.
+
+**What is in the clear.** The HTTP listener has no TLS, so put a reverse proxy in front of it. The SMTP relay is unencrypted unless you give it a certificate, in which case it refuses logins before STARTTLS.
+
+**What is open.** `/healthz`, `/readyz` and `/metrics` need no login. The metrics are totals without addresses or client names.

@@ -25,11 +25,12 @@ type Store struct {
 
 // Open opens (and creates if needed) the SQLite audit database at path.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, fmt.Errorf("open audit db: %w", err)
 	}
-	// SQLite concurrency: serialize writes with a busy timeout.
+	// Serialise writes in this process. The busy timeout covers other processes
+	// such as the CLI and the container health check.
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS audit (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -42,6 +43,9 @@ func Open(path string) (*Store, error) {
 		request_id TEXT NOT NULL DEFAULT ''
 	)`); err != nil {
 		return nil, fmt.Errorf("create audit table: %w", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts)`); err != nil {
+		return nil, fmt.Errorf("create audit index: %w", err)
 	}
 	// provider_status tracks the latest delivery/test outcome per provider
 	// (status, last used timestamp, last error). One row per provider name.
@@ -83,7 +87,7 @@ type Row struct {
 type ProviderStatus struct {
 	Name      string `json:"name"`
 	Status    string `json:"status"`
-	LastUsed  string `json:"last_used"`  // RFC3339 timestamp (empty when never used)
+	LastUsed  string `json:"last_used"` // RFC3339 timestamp (empty when never used)
 	LastError string `json:"last_error"`
 }
 
@@ -150,6 +154,38 @@ func (s *Store) List(n int) ([]Row, error) {
 	return out, rows.Err()
 }
 
+// Usage is an account's send count in a day and in a month.
+type Usage struct {
+	Day   int
+	Month int
+}
+
+// UsageAt counts send attempts per from address (lower case) for the UTC day
+// and month containing now. Delivered and failed sends count; refused ones do
+// not. It is used to restore quotas after a restart.
+func (s *Store) UsageAt(now time.Time) (map[string]Usage, error) {
+	now = now.UTC()
+	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	rows, err := s.db.Query(`SELECT lower(from_addr), SUM(ts >= ?), COUNT(*) FROM audit
+		WHERE ts >= ? AND status IN (?, ?) GROUP BY lower(from_addr)`,
+		day, month, StatusDelivered, StatusError)
+	if err != nil {
+		return nil, fmt.Errorf("audit usage: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]Usage{}
+	for rows.Next() {
+		var from string
+		var u Usage
+		if err := rows.Scan(&from, &u.Day, &u.Month); err != nil {
+			return nil, err
+		}
+		out[from] = u
+	}
+	return out, rows.Err()
+}
+
 // Count returns the number of rows in a given status (empty = all).
 func (s *Store) Count(status string) (int, error) {
 	q := "SELECT COUNT(*) FROM audit"
@@ -175,7 +211,7 @@ func (s *Store) Prune(cutoff time.Time) (int, error) {
 	if cutoff.IsZero() {
 		return 0, nil
 	}
-	res, err := s.db.Exec("DELETE FROM audit WHERE ts < ?", cutoff.Format(time.RFC3339))
+	res, err := s.db.Exec("DELETE FROM audit WHERE ts < ?", cutoff.UTC().Format(time.RFC3339))
 	if err != nil {
 		return 0, fmt.Errorf("prune audit: %w", err)
 	}

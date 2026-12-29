@@ -12,48 +12,54 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
+	"log"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/thomasteoh/smtp-router/internal/provider"
 
 	_ "modernc.org/sqlite" // pure-Go SQLite driver (no CGO)
 )
 
 // Job status values.
 const (
-	StatusQueued   = "queued"
-	StatusRunning  = "running"
+	StatusQueued    = "queued"
+	StatusRunning   = "running"
 	StatusDelivered = "delivered"
-	StatusDead     = "dead"
+	StatusDead      = "dead"
 )
 
-// Attachment mirrors the provider attachment shape for persistence.
-type Attachment struct {
-	Filename    string `json:"filename"`
-	ContentType string `json:"content_type"`
-	ContentB64  string `json:"content_b64"`
-}
+// ErrFull is returned by Enqueue when the backlog has reached MaxSize.
+var ErrFull = errors.New("queue full")
 
-// Job is one queued send. To and Attachments are stored as JSON in SQLite.
+// Attachment is the provider attachment, stored as JSON.
+type Attachment = provider.Attachment
+
+// Job is one queued send. Message content is never included in JSON output,
+// and is deleted from the database once the job finishes.
 type Job struct {
-	ID          int64
-	RequestID   string
-	Client      string
-	From        string
-	To          []string
-	Subject     string
-	Body        string
-	HTML        string
-	Attachments []Attachment
-	Provider    string // optional override; empty = account default
-	Priority    int    // higher = more urgent (drained first)
-	SendAt      time.Time
-	Attempts    int
-	Status      string
-	Error       string
-	CreatedAt   time.Time
-	NextAttempt time.Time
+	ID          int64        `json:"id"`
+	RequestID   string       `json:"request_id"`
+	Client      string       `json:"client"`
+	From        string       `json:"from"`
+	To          []string     `json:"to"`
+	Subject     string       `json:"-"`
+	Body        string       `json:"-"`
+	HTML        string       `json:"-"`
+	Attachments []Attachment `json:"-"`
+	Provider    string       `json:"provider"`
+	Priority    int          `json:"priority"` // higher = more urgent (drained first)
+	SendAt      time.Time    `json:"send_at,omitzero"`
+	Attempts    int          `json:"attempts"`
+	Status      string       `json:"status"`
+	Error       string       `json:"error"`
+	CreatedAt   time.Time    `json:"created_at"`
+	NextAttempt time.Time    `json:"next_attempt,omitzero"`
+
+	// LastAttempt is set by the pool when a failure would mark the job dead.
+	LastAttempt bool `json:"-"`
 }
 
 // RateLimitedError signals that a send was refused by a rate limiter at
@@ -73,16 +79,17 @@ func IsRateLimited(err error) bool {
 	return errors.As(err, &rl)
 }
 
-// Stats are aggregate queue counters.
+// Stats are aggregate queue counters. Delivered, Dead and Retries count since
+// the process started.
 type Stats struct {
-	Queued   int
-	Running  int
-	Delivered int64
-	Dead     int64
-	Retries  int64
-	Workers  int
-	MaxSize  int
-	MaxRetries int
+	Queued     int   `json:"queued"`
+	Running    int   `json:"running"`
+	Delivered  int64 `json:"delivered"`
+	Dead       int64 `json:"dead"`
+	Retries    int64 `json:"retries"`
+	Workers    int   `json:"workers"`
+	MaxSize    int   `json:"max_size"`
+	MaxRetries int   `json:"max_retries"`
 }
 
 // Store is a durable job queue backed by SQLite.
@@ -92,7 +99,16 @@ type Store struct {
 
 // Open opens (and creates if needed) the queue database at path.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	// Queued jobs hold message content, so keep the file private to this user.
+	if path != ":memory:" {
+		// #nosec G304 -- the path comes from the config file, not from a request.
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("open queue db: %w", err)
+		}
+		_ = f.Close()
+	}
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=secure_delete(1)")
 	if err != nil {
 		return nil, fmt.Errorf("open queue db: %w", err)
 	}
@@ -166,7 +182,7 @@ func (s *Store) Claim(limit int, now time.Time) ([]Job, error) {
 	if err != nil {
 		return nil, fmt.Errorf("claim begin: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.Query(`SELECT id, request_id, client, from_addr, to_addr, subject, body,
 		html, attachments, provider, priority, send_at, attempts, status, error,
@@ -181,7 +197,7 @@ func (s *Store) Claim(limit int, now time.Time) ([]Job, error) {
 		return nil, fmt.Errorf("claim select: %w", err)
 	}
 	jobs, err := scanJobs(rows)
-	rows.Close()
+	_ = rows.Close()
 	if err != nil {
 		return nil, err
 	}
@@ -200,10 +216,14 @@ func (s *Store) Claim(limit int, now time.Time) ([]Job, error) {
 	return jobs, nil
 }
 
-// Finish marks a job terminal (delivered or dead) without incrementing
-// attempts.
+// clearContent is the SQL that drops message content from a finished job.
+const clearContent = `subject = '', body = '', html = '', attachments = '[]'`
+
+// Finish marks a job terminal (delivered or dead), counts the attempt, and
+// deletes its message content.
 func (s *Store) Finish(id int64, status, errMsg string) error {
-	_, err := s.db.Exec(`UPDATE jobs SET status = ?, error = ? WHERE id = ? AND status = 'running'`, status, errMsg, id)
+	_, err := s.db.Exec(`UPDATE jobs SET status = ?, error = ?, attempts = attempts + 1, `+clearContent+`
+		WHERE id = ? AND status = 'running'`, status, errMsg, id)
 	if err != nil {
 		return fmt.Errorf("finish job: %w", err)
 	}
@@ -251,8 +271,7 @@ func (s *Store) Recover(delay time.Duration) (int, error) {
 	return int(n), nil
 }
 
-// Count returns the number of jobs in a status (empty = all non-dead? no:
-// empty = all rows).
+// Count returns the number of jobs in a status (empty = all rows).
 func (s *Store) Count(status string) (int, error) {
 	var n int
 	if status == "" {
@@ -289,7 +308,7 @@ func (s *Store) List(limit int, status string) ([]Job, error) {
 // Cancel marks a queued job dead (cancelled). Running jobs cannot be cancelled
 // (they are in flight); returns false in that case.
 func (s *Store) Cancel(id int64) (bool, error) {
-	res, err := s.db.Exec(`UPDATE jobs SET status = 'dead', error = 'cancelled'
+	res, err := s.db.Exec(`UPDATE jobs SET status = 'dead', error = 'cancelled', `+clearContent+`
 		WHERE id = ? AND status = 'queued'`, id)
 	if err != nil {
 		return false, fmt.Errorf("cancel job: %w", err)
@@ -298,12 +317,23 @@ func (s *Store) Cancel(id int64) (bool, error) {
 	return n > 0, nil
 }
 
+// Prune deletes finished jobs created before cutoff and returns how many.
+func (s *Store) Prune(cutoff time.Time) (int, error) {
+	res, err := s.db.Exec(`DELETE FROM jobs WHERE status IN ('delivered', 'dead') AND created_at < ?`,
+		cutoff.UTC().Format(time.RFC3339))
+	if err != nil {
+		return 0, fmt.Errorf("prune jobs: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
 // scanJobs reads rows into Jobs.
 func scanJobs(rows *sql.Rows) ([]Job, error) {
-	var out []Job
+	out := []Job{} // JSON must be [] rather than null
 	for rows.Next() {
 		var j Job
 		var to, atts string
@@ -373,10 +403,7 @@ func (c *Config) defaults() {
 	if c.Batch <= 0 {
 		c.Batch = 8
 	}
-	if c.MaxRetries < 0 {
-		c.MaxRetries = 0
-	}
-	if c.MaxRetries == 0 {
+	if c.MaxRetries <= 0 {
 		c.MaxRetries = 3
 	}
 	if c.RetryBase <= 0 {
@@ -404,7 +431,8 @@ func (p *Pool) Recover() (int, error) {
 	return p.store.Recover(p.recoverDelay)
 }
 
-// Run starts the worker loop and blocks until ctx is done. Each worker claims
+// Run starts the workers and blocks until ctx is done and every delivery in
+// progress has finished. Each worker claims
 // a batch, delivers sequentially, and marks results. An empty batch is slept
 // briefly to avoid busy-looping.
 func (p *Pool) Run(ctx context.Context) {
@@ -440,12 +468,14 @@ func (p *Pool) Run(ctx context.Context) {
 				for _, j := range jobs {
 					select {
 					case <-ctx.Done():
-						// Shutdown mid-batch: leave unprocessed jobs queued.
-						// The Recover on next start reclaims running ones.
+						// Shutdown mid-batch: the rest of the batch stays
+						// marked running, and Recover reclaims it on start.
 						return
 					default:
 					}
-					p.deliverOne(ctx, j)
+					// Let a delivery that has started run to completion.
+					// Cutting it off could send the message twice.
+					p.deliverOne(context.WithoutCancel(ctx), j)
 				}
 			}
 		}()
@@ -455,9 +485,10 @@ func (p *Pool) Run(ctx context.Context) {
 
 // deliverOne delivers a single claimed job and records the outcome.
 func (p *Pool) deliverOne(ctx context.Context, j Job) {
+	j.LastAttempt = j.Attempts+1 >= p.maxRetries
 	_, err := p.deliver(ctx, j)
 	if err == nil {
-		_ = p.store.Finish(j.ID, StatusDelivered, "")
+		logErr(p.store.Finish(j.ID, StatusDelivered, ""))
 		p.delivered.Add(1)
 		return
 	}
@@ -467,21 +498,30 @@ func (p *Pool) deliverOne(ctx context.Context, j Job) {
 		if rl := new(RateLimitedError); errors.As(err, &rl) && rl.RetryAfter > 0 {
 			delay = rl.RetryAfter
 		}
-		_ = p.store.RequeueRateLimited(j.ID, time.Now().UTC().Add(delay))
+		logErr(p.store.RequeueRateLimited(j.ID, time.Now().UTC().Add(delay)))
 		return
 	}
-	// Real failure: retry with backoff, or mark dead when exhausted.
-	if j.Attempts+1 >= p.maxRetries {
-		_ = p.store.Finish(j.ID, StatusDead, err.Error())
+	// Real failure: retry with backoff, or mark dead when retrying is
+	// pointless or exhausted.
+	if j.LastAttempt || provider.IsPermanent(err) {
+		logErr(p.store.Finish(j.ID, StatusDead, err.Error()))
 		p.dead.Add(1)
 		return
 	}
-	backoff := p.retryBase * time.Duration(1<<uint(j.Attempts)) // 1,2,4,...
-	if backoff > 10*time.Minute {
-		backoff = 10 * time.Minute
+	const maxBackoff = 10 * time.Minute
+	backoff := p.retryBase
+	for i := 0; i < j.Attempts && backoff < maxBackoff; i++ {
+		backoff *= 2
 	}
-	_ = p.store.Requeue(j.ID, time.Now().UTC().Add(backoff), err.Error())
+	backoff = min(backoff, maxBackoff)
+	logErr(p.store.Requeue(j.ID, time.Now().UTC().Add(backoff), err.Error()))
 	p.retries.Add(1)
+}
+
+func logErr(err error) {
+	if err != nil {
+		log.Printf("queue: %v", err)
+	}
 }
 
 // Stats returns aggregate counters and store depth.
@@ -522,7 +562,7 @@ func (p *Pool) Enqueue(j Job) (int64, error) {
 			return 0, fmt.Errorf("queue depth: %w", err)
 		}
 		if depth >= p.cfg.MaxSize {
-			return 0, fmt.Errorf("queue full (max_size %d, depth %d)", p.cfg.MaxSize, depth)
+			return 0, fmt.Errorf("%w (max_size %d, depth %d)", ErrFull, p.cfg.MaxSize, depth)
 		}
 	}
 	return p.store.Enqueue(j)
@@ -544,9 +584,4 @@ func (p *Pool) Depth() (int, error) {
 		return 0, err
 	}
 	return q + r, nil
-}
-
-// String keeps the package self-describing.
-func (j Job) String() string {
-	return strings.TrimSpace(j.From + " -> " + strings.Join(j.To, ","))
 }

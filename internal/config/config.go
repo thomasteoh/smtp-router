@@ -1,5 +1,5 @@
-// Package config loads the smtp-router configuration from an environment
-// file or YAML. It defines the providers, accounts, rate limits, rules,
+// Package config loads the smtp-router configuration from a JSON file and
+// environment variables. It defines the providers, accounts, rate limits, rules,
 // clients (API keys), webhooks, and OIDC settings the router operates with.
 package config
 
@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -66,7 +67,8 @@ type Client struct {
 	AllowedFrom []string `json:"allowed_from,omitempty"`
 }
 
-// OIDC is the Zitadel integration for human admin access.
+// OIDC configures human admin access through any OpenID Connect provider that
+// supports discovery.
 type OIDC struct {
 	Issuer       string   `json:"issuer"`
 	ClientID     string   `json:"client_id"`
@@ -74,37 +76,61 @@ type OIDC struct {
 	Scopes       []string `json:"scopes"`
 	AdminRole    string   `json:"admin_role"`
 	RedirectURL  string   `json:"redirect_url"`
+	// RolesClaim names the claim that holds the user's roles. A dotted path
+	// such as "realm_access.roles" reaches into nested claims. Empty tries
+	// the well-known claims in the oidc package.
+	RolesClaim string `json:"roles_claim,omitempty"`
 }
 
 // Queue is the asynchronous send queue tuning.
 type Queue struct {
-	Enabled    bool   `json:"enabled"`              // async send path (default off)
-	Workers    int    `json:"workers"`              // worker pool size
-	Batch      int    `json:"batch"`                // jobs claimed per worker per round
-	MaxSize    int    `json:"max_size"`             // max queued jobs (0 = unlimited)
-	MaxRetries int    `json:"max_retries"`          // retries per job before dead
-	RetryBase  int    `json:"retry_base"`           // initial backoff (seconds)
-	DBPath     string `json:"db_path"`              // queue sqlite path
+	Enabled    bool   `json:"enabled"`     // async send path (default off)
+	Workers    int    `json:"workers"`     // worker pool size
+	Batch      int    `json:"batch"`       // jobs claimed per worker per round
+	MaxSize    int    `json:"max_size"`    // max queued jobs (0 = unlimited)
+	MaxRetries int    `json:"max_retries"` // delivery attempts before a job is dead
+	RetryBase  int    `json:"retry_base"`  // initial backoff (seconds)
+	DBPath     string `json:"db_path"`     // queue sqlite path
 }
 
 // Config is the full router configuration.
 type Config struct {
-	Providers  []Provider          `json:"providers"`
-	Accounts   map[string]Account  `json:"accounts"`
-	Allowlist  []string            `json:"allowlist"`
-	Denylist   []string            `json:"denylist"`
-	Clients    map[string]Client   `json:"clients"`
-	Webhooks   []Webhook           `json:"webhooks"`
-	OIDC       *OIDC               `json:"oidc,omitempty"`
-	AdminToken string              `json:"admin_token,omitempty"`
+	// Hostname is the name the router uses in EHLO, in its SMTP banner and in
+	// Message-ID headers. Empty uses the machine's hostname.
+	Hostname   string             `json:"hostname,omitempty"`
+	Providers  []Provider         `json:"providers"`
+	Accounts   map[string]Account `json:"accounts"`
+	Allowlist  []string           `json:"allowlist"`
+	Denylist   []string           `json:"denylist"`
+	Clients    map[string]Client  `json:"clients"`
+	Webhooks   []Webhook          `json:"webhooks"`
+	OIDC       *OIDC              `json:"oidc,omitempty"`
+	AdminToken string             `json:"admin_token,omitempty"`
 	// DefaultRate applies when an account has no explicit Rate.
 	DefaultRate Rate  `json:"default_rate"`
 	Queue       Queue `json:"queue,omitempty"`
+
+	// RetentionDays deletes audit rows and finished queue jobs older than
+	// this many days (0 = keep forever).
+	RetentionDays int `json:"retention_days,omitempty"`
 
 	// Brand is the configurable UI branding. All fields optional; empty falls
 	// back to the embedded defaults. Colour is the primary accent; Accent is
 	// the secondary accent; Paper is the page background; Ink is the text.
 	Brand Brand `json:"brand,omitempty"`
+
+	// file holds the values environment variables may override, as they were
+	// in the config file. Save writes these back, so a secret passed in the
+	// environment never ends up on disk.
+	file *overridable
+}
+
+// overridable is the set of fields applyEnv can change.
+type overridable struct {
+	Hostname    string
+	AdminToken  string
+	DefaultRate Rate
+	Brand       Brand
 }
 
 // Brand is the configurable UI branding for the admin console.
@@ -119,14 +145,19 @@ type Brand struct {
 	Tagline     string `json:"tagline,omitempty"`
 }
 
-// Load reads the config from a JSON file at path. If path is empty it looks
-// for a JSON config at $SMTP_ROUTER_CONFIG. Values may also be supplied via
+// ResolvePath returns path, or $SMTP_ROUTER_CONFIG when path is empty.
+func ResolvePath(path string) string {
+	if path == "" {
+		return os.Getenv("SMTP_ROUTER_CONFIG")
+	}
+	return path
+}
+
+// Load reads the config from the JSON file at ResolvePath(path). Values may also be supplied via
 // environment variables (SMTP_ROUTER_*), which override file values.
 func Load(path string) (*Config, error) {
 	cfg := &Config{}
-	if path == "" {
-		path = os.Getenv("SMTP_ROUTER_CONFIG")
-	}
+	path = ResolvePath(path)
 	if path != "" {
 		// #nosec G703,G304 -- path comes from the -config CLI flag or
 		// SMTP_ROUTER_CONFIG env, not from HTTP input. No untrusted traversal.
@@ -138,24 +169,37 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("parse config: %w", err)
 		}
 	}
-	applyEnv(cfg)
+	cfg.file = &overridable{cfg.Hostname, cfg.AdminToken, cfg.DefaultRate, cfg.Brand}
+	if err := applyEnv(cfg); err != nil {
+		return nil, err
+	}
 	if cfg.DefaultRate.Day == 0 && cfg.DefaultRate.Month == 0 {
 		cfg.DefaultRate = Rate{Day: 200, Month: 2000}
 	}
 	return cfg, nil
 }
 
-func applyEnv(cfg *Config) {
+func applyEnv(cfg *Config) error {
+	if v := os.Getenv("SMTP_ROUTER_HOSTNAME"); v != "" {
+		cfg.Hostname = v
+	}
 	if v := os.Getenv("SMTP_ROUTER_ADMIN_TOKEN"); v != "" {
 		cfg.AdminToken = v
 	}
 	if v := os.Getenv("SMTP_ROUTER_DEFAULT_DAY"); v != "" {
-		cfg.DefaultRate.Day = atoi(v)
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("SMTP_ROUTER_DEFAULT_DAY: %q is not a number", v)
+		}
+		cfg.DefaultRate.Day = n
 	}
 	if v := os.Getenv("SMTP_ROUTER_DEFAULT_MONTH"); v != "" {
-		cfg.DefaultRate.Month = atoi(v)
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("SMTP_ROUTER_DEFAULT_MONTH: %q is not a number", v)
+		}
+		cfg.DefaultRate.Month = n
 	}
-	// Brand (SMTP_ROUTER_BRAND_* env overrides; JSON file values win when set).
 	if v := os.Getenv("SMTP_ROUTER_BRAND_NAME"); v != "" {
 		cfg.Brand.Name = v
 	}
@@ -180,52 +224,30 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("SMTP_ROUTER_BRAND_TAGLINE"); v != "" {
 		cfg.Brand.Tagline = v
 	}
+	return nil
 }
 
-func atoi(s string) int {
-	n := 0
-	neg := false
-	for i, c := range s {
-		if i == 0 && c == '-' {
-			neg = true
-			continue
-		}
-		if c < '0' || c > '9' {
-			return 0
-		}
-		n = n*10 + int(c-'0')
-	}
-	if neg {
-		return -n
-	}
-	return n
-}
-
-// Validate checks required configuration. It returns an error when the
-// config is unusable — e.g. no admin token (which would fail-open the admin
-// API), no providers, or no accounts.
+// Validate returns an error when the config is unusable or unsafe, such as a
+// missing admin token. A config with no providers or accounts is valid, so
+// they can be added later through the admin API.
 func (c *Config) Validate() error {
 	if c.AdminToken == "" {
-		return fmt.Errorf("admin_token is required: set admin_token (or SMTP_ROUTER_ADMIN_TOKEN) or admin access fails open")
+		return fmt.Errorf("admin_token is required: set admin_token (or SMTP_ROUTER_ADMIN_TOKEN) ")
 	}
-	if len(c.Providers) == 0 {
-		return fmt.Errorf("no providers configured")
+	if c.RetentionDays != 0 && c.RetentionDays < 31 {
+		return fmt.Errorf("retention_days must be 0 (keep forever) or at least 31: monthly quotas are restored from the audit log")
 	}
-	if len(c.Accounts) == 0 {
-		return fmt.Errorf("no accounts configured")
+	if c.OIDC != nil {
+		if c.OIDC.Issuer == "" || c.OIDC.ClientID == "" || c.OIDC.RedirectURL == "" {
+			return fmt.Errorf("oidc: issuer, client_id and redirect_url are required")
+		}
+		if c.OIDC.AdminRole == "" {
+			return fmt.Errorf("oidc: admin_role is required, otherwise every user of the identity provider would be an admin")
+		}
 	}
 	for _, p := range c.Providers {
-		switch p.Type {
-		case "smtp":
-			if p.Host == "" {
-				return fmt.Errorf("provider %q: smtp host required", p.Name)
-			}
-		case "api":
-			if p.URL == "" {
-				return fmt.Errorf("provider %q: api url required", p.Name)
-			}
-		default:
-			return fmt.Errorf("provider %q: unsupported type %q", p.Name, p.Type)
+		if err := p.Validate(); err != nil {
+			return err
 		}
 	}
 	// Allocation entries must reference configured providers.
@@ -242,13 +264,59 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// Validate checks that a provider has the fields its type needs.
+func (p Provider) Validate() error {
+	if p.Name == "" {
+		return fmt.Errorf("provider name required")
+	}
+	switch p.Type {
+	case "smtp":
+		if p.Host == "" {
+			return fmt.Errorf("provider %q: smtp host required", p.Name)
+		}
+	case "api":
+		if p.URL == "" {
+			return fmt.Errorf("provider %q: api url required", p.Name)
+		}
+	default:
+		return fmt.Errorf("provider %q: unsupported type %q", p.Name, p.Type)
+	}
+	return nil
+}
+
+// Warnings lists problems that stop some mail from sending but do not stop
+// the router from running.
+func (c *Config) Warnings() []string {
+	var out []string
+	if len(c.Providers) == 0 {
+		out = append(out, "no providers configured: nothing can be sent")
+	}
+	if len(c.Accounts) == 0 {
+		out = append(out, "no accounts configured: nothing can be sent")
+	}
+	if len(c.Allowlist) == 0 {
+		out = append(out, "allowlist is empty: every sender is refused")
+	}
+	for from, a := range c.Accounts {
+		if len(a.Allocation) == 0 && c.ProviderNamed(a.Provider) == nil {
+			out = append(out, fmt.Sprintf("account %q uses unknown provider %q", from, a.Provider))
+		}
+	}
+	return out
+}
+
 // Save writes the config back to the file at path (used by admin mutations so
 // changes survive restart).
 func (c *Config) Save(path string) error {
 	if path == "" {
 		return fmt.Errorf("no config path to save")
 	}
-	b, err := json.MarshalIndent(c, "", "  ")
+	out := *c
+	if c.file != nil {
+		out.Hostname, out.AdminToken = c.file.Hostname, c.file.AdminToken
+		out.DefaultRate, out.Brand = c.file.DefaultRate, c.file.Brand
+	}
+	b, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
@@ -263,11 +331,11 @@ func (c *Config) Save(path string) error {
 	}
 	defer os.Remove(tmp.Name())
 	if _, err := tmp.Write(b); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return fmt.Errorf("write temp config: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return fmt.Errorf("sync temp config: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
@@ -282,13 +350,11 @@ func (c *Config) Save(path string) error {
 	return nil
 }
 
-// LookupAccount resolves a from address to its account config, returning the
-// account and whether it exists.
+// LookupAccount resolves a from address to its account, ignoring case. It
+// relies on Normalize having lower-cased the keys.
 func (c *Config) LookupAccount(from string) (Account, bool) {
-	if a, ok := c.Accounts[from]; ok {
-		return a, true
-	}
-	return Account{}, false
+	a, ok := c.Accounts[strings.ToLower(from)]
+	return a, ok
 }
 
 // ProviderNamed returns the named provider, or nil.
@@ -301,8 +367,17 @@ func (c *Config) ProviderNamed(name string) *Provider {
 	return nil
 }
 
-// Normalize trims whitespace from allowlist/denylist entries.
+// Normalize trims allowlist/denylist entries, lower-cases account keys, and
+// fills in the hostname.
 func (c *Config) Normalize() {
+	if c.Hostname == "" {
+		c.Hostname, _ = os.Hostname()
+	}
+	accounts := make(map[string]Account, len(c.Accounts))
+	for from, a := range c.Accounts {
+		accounts[strings.ToLower(strings.TrimSpace(from))] = a
+	}
+	c.Accounts = accounts
 	for i := range c.Allowlist {
 		c.Allowlist[i] = strings.TrimSpace(c.Allowlist[i])
 	}

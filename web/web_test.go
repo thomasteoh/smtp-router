@@ -10,27 +10,26 @@ func TestIndexTemplateRenders(t *testing.T) {
 	src := string(IndexHTML())
 	page := template.Must(template.New("index").Parse(src))
 	data := map[string]any{
-		"Email":       "thomas@awry.com.au",
-		"Name":        "Thomas Teoh",
-		"Roles":       []string{"admin"},
-		"AccessToken": "eyJhbG...NiJ9.acc.xyz",
+		"Email": "admin@example.com",
+		"Name":  "Example Admin",
+		"Brand": map[string]any{"Name": "acme", "LogoURL": "/logo.svg", "LogoEnabled": true},
 	}
 	var b strings.Builder
 	if err := page.ExecuteTemplate(&b, "index", data); err != nil {
 		t.Fatalf("render: %v", err)
 	}
 	out := b.String()
-	if !strings.Contains(out, "thomas@awry.com.au") {
+	if !strings.Contains(out, "admin@example.com") {
 		t.Fatalf("email not rendered")
 	}
-	if !strings.Contains(out, "smtp-router admin") {
+	if !strings.Contains(out, "acme admin") {
 		t.Fatalf("title not rendered")
 	}
-	if !strings.Contains(out, "eyJhbG...NiJ9.acc.xyz") {
-		t.Fatalf("access token not embedded")
-	}
-	if strings.Contains(out, "IDTOKEN_REF") {
-		t.Fatalf("ID token reference must not be embedded")
+	// The console must not load anything from a third party.
+	for _, ref := range []string{`src="http`, `href="http`, "@import"} {
+		if strings.Contains(out, ref) {
+			t.Fatalf("page references an external resource: %s", ref)
+		}
 	}
 	if !strings.Contains(out, "addProvider") {
 		t.Fatalf("script missing")

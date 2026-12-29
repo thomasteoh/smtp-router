@@ -1,0 +1,14 @@
+name: Feature request
+description: Suggest a change
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Check "What it doesn't do" in the README first.
+    validations: { required: true }
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like the router to do?

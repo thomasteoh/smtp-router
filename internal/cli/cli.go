@@ -1,284 +1,178 @@
-// Package cli implements the smtp-router command-line interface: `serve`
-// and `admin` subcommands. Admin operations mirror the HTTP admin API.
+// Package cli implements the smtp-router commands: serve, admin and health.
 package cli
 
 import (
-	"context"
+	"flag"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
-	"github.com/thomasteoh/smtp-router/internal/auth"
 	"github.com/thomasteoh/smtp-router/internal/audit"
+	"github.com/thomasteoh/smtp-router/internal/auth"
 	"github.com/thomasteoh/smtp-router/internal/config"
-	"github.com/thomasteoh/smtp-router/internal/oidc"
-	"github.com/thomasteoh/smtp-router/internal/portal"
-	"github.com/thomasteoh/smtp-router/internal/queue"
-	"github.com/thomasteoh/smtp-router/internal/ratelimit"
-	"github.com/thomasteoh/smtp-router/internal/rules"
-	"github.com/thomasteoh/smtp-router/internal/server"
-	"github.com/thomasteoh/smtp-router/internal/smtprelay"
-	"github.com/thomasteoh/smtp-router/internal/webhook"
 )
 
-// Serve runs the HTTP API server and, when a relay address is provided, the
-// SMTP-protocol relay listener. Both share the same client keys, rules,
-// rate limits, providers, audit store and webhooks.
-func Serve(cfgPath, addr, smtpAddr, dbPath string) error {
-	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		return err
-	}
-	if err := cfg.Validate(); err != nil {
-		return fmt.Errorf("config: %w", err)
-	}
-	cfg.Normalize()
+// AdminUsage describes the admin subcommands.
+const AdminUsage = `usage: smtp-router admin <subcommand> [flags]
 
-	// Wire audit.
-	ad, err := audit.Open(dbPath)
-	if err != nil {
-		return err
-	}
-	defer ad.Close()
+  add-client [-config file] [-note text] [-allowed-from a@x,b@x] <name>
+        create an API key and save its hash to the config file.
+        Restart a running router afterwards. To avoid the restart, use
+        the console or POST /admin/clients instead.
+  list-clients [-config file]
+  usage        [-db file]    count sends by status and by account
+  list-audit   [-db file] [-n 50]`
 
-	// Wire auth: load clients from config. Config stores hash(raw) (never raw),
-	// so Add places the stored hash directly — re-hashing here would double-hash
-	// and invalidate every client key after a restart.
-	au := auth.New()
-	for name, c := range cfg.Clients {
-		au.Add(name, c.Key)
-	}
-
-	lim := ratelimit.New()
-	rl := rules.New(cfg.Allowlist, cfg.Denylist)
-	hk := webhook.New(cfg.Webhooks)
-
-	// OIDC verifier (admin access), if configured.
-	var ov *oidc.Verifier
-	if cfg.OIDC != nil {
-		ov = oidc.New(oidc.Config{
-			Issuer:      cfg.OIDC.Issuer,
-			ClientID:    cfg.OIDC.ClientID,
-			Scopes:      cfg.OIDC.Scopes,
-			AdminRole:   cfg.OIDC.AdminRole,
-			RedirectURL: cfg.OIDC.RedirectURL,
-		})
-	}
-
-	s, err := server.New(cfg, au, ad, lim, rl, hk, ov)
-	if err != nil {
-		return err
-	}
-	// Record the config path so admin mutations persist across restart.
-	s.SetConfigPath(cfgPath)
-
-	// Async send queue: build the worker pool and start it when enabled.
-	var qctx context.Context
-	var qcancel context.CancelFunc
-	if cfg.Queue.Enabled {
-		qdbPath := cfg.Queue.DBPath
-		if qdbPath == "" {
-			qdbPath = dbPath + ".queue" // default: alongside the audit db
-		}
-		qstore, err := queue.Open(qdbPath)
-		if err != nil {
-			return fmt.Errorf("queue: %w", err)
-		}
-		// Recover jobs left 'running' by a previous run.
-		if _, err := qstore.Recover(5 * time.Second); err != nil {
-			return fmt.Errorf("queue recover: %w", err)
-		}
-		pool := queue.NewPool(qstore, queue.Config{
-			Workers:    cfg.Queue.Workers,
-			Batch:      cfg.Queue.Batch,
-			MaxSize:    cfg.Queue.MaxSize,
-			MaxRetries: cfg.Queue.MaxRetries,
-			RetryBase:  time.Duration(cfg.Queue.RetryBase) * time.Second,
-		}, func(ctx context.Context, job queue.Job) (string, error) {
-			// Deliver via the account's provider, honoring per-request
-			// override and per-account rate limits at delivery time.
-			return s.DeliverJob(ctx, job)
-		})
-		s.SetQueue(pool)
-		qctx, qcancel = context.WithCancel(context.Background())
-		go pool.Run(qctx)
-		defer func() {
-			qcancel()
-			_ = qstore.Close()
-		}()
-	}
-
-	// Admin web portal (OIDC Connect login flow). Reuses the router's verifier
-	// for the ID-token admin-role check; the code exchange uses the OIDC
-	// client secret from the config.
-	if cfg.OIDC != nil {
-		s.SetPortal(portal.New(portal.Config{
-			Issuer:       cfg.OIDC.Issuer,
-			ClientID:     cfg.OIDC.ClientID,
-			ClientSecret: cfg.OIDC.ClientSecret,
-			Scopes:       cfg.OIDC.Scopes,
-			AdminRole:    cfg.OIDC.AdminRole,
-			RedirectURL:  cfg.OIDC.RedirectURL,
-			Brand:        cfg.Brand,
-		}, ov))
-	}
-
-	// SMTP-protocol relay listener. When smtpAddr is set, downstream apps
-	// (Zulip, Zitadel, Vaultwarden, Wiki.js) can relay through the router by
-	// authenticating with their client key (username=client, password=key).
-	// The relay reuses the same pipeline as /send.
-	var relay *smtprelay.Server
-	if smtpAddr != "" {
-		relay = smtprelay.New(smtprelay.Config{
-			Addr:    smtpAddr,
-			Auth:    s, // server implements smtprelay.Authenticator
-			Deliver: s, // server implements smtprelay.Deliverer
-		})
-		if err := relay.Listen(); err != nil {
-			return err
-		}
-		fmt.Printf("smtp-router smtp relay listening on %s\n", smtpAddr)
-		rctx, rcancel := context.WithCancel(context.Background())
-		go func() { _ = relay.Serve(rctx) }()
-		defer func() {
-			rcancel()
-			_ = relay.Close()
-		}()
-	}
-
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-	fmt.Printf("smtp-router listening on %s (db %s)\n", addr, dbPath)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		return err
-	}
-	return nil
-}
-
-// Admin runs an admin subcommand.
-func Admin(args []string) error {
+// Admin runs an admin subcommand, writing its output to w.
+func Admin(w io.Writer, args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: smtp-router admin <subcommand> [args]")
+		return fmt.Errorf("missing subcommand\n%s", AdminUsage)
 	}
-	sub := args[0]
+	sub, args := args[0], args[1:]
+	fs := flag.NewFlagSet("admin "+sub, flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "config file (default $SMTP_ROUTER_CONFIG)")
+	dbPath := fs.String("db", "smtp-router.db", "audit database")
+	note := fs.String("note", "", "note stored with the client")
+	allowedFrom := fs.String("allowed-from", "", "comma-separated from addresses the client may use")
+	n := fs.Int("n", 50, "number of rows")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	switch sub {
 	case "add-client":
-		return adminAddClient(args[1:])
+		if fs.NArg() != 1 {
+			return fmt.Errorf("add-client needs exactly one name, after any flags\n%s", AdminUsage)
+		}
+		return addClient(w, *cfgPath, config.Client{Name: fs.Arg(0), Note: *note, AllowedFrom: splitList(*allowedFrom)})
 	case "list-clients":
-		return adminListClients(args[1:])
+		return listClients(w, *cfgPath)
 	case "usage":
-		return adminUsage(args[1:])
+		return usage(w, *dbPath)
 	case "list-audit":
-		return adminListAudit(args[1:])
-	default:
-		return fmt.Errorf("unknown admin subcommand %q", sub)
+		return listAudit(w, *dbPath, *n)
 	}
+	return fmt.Errorf("unknown admin subcommand %q\n%s", sub, AdminUsage)
 }
 
-func adminAddClient(args []string) error {
-	if len(args) < 1 {
-		return fmt.Errorf("usage: smtp-router admin add-client <name>")
+func addClient(w io.Writer, cfgPath string, c config.Client) error {
+	path := config.ResolvePath(cfgPath)
+	if path == "" {
+		return fmt.Errorf("add-client needs -config or SMTP_ROUTER_CONFIG")
 	}
-	name := args[0]
-	au := auth.New()
-	key, err := au.Generate(name)
+	cfg, err := config.Load(path)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("client=%s key=%s\n", name, key)
+	if _, ok := cfg.Clients[c.Name]; ok {
+		return fmt.Errorf("client %q already exists", c.Name)
+	}
+	key, err := auth.New().Generate(c.Name)
+	if err != nil {
+		return err
+	}
+	c.Key = auth.HashHex(key)
+	if cfg.Clients == nil {
+		cfg.Clients = map[string]config.Client{}
+	}
+	cfg.Clients[c.Name] = c
+	if err := cfg.Save(path); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "client=%s key=%s\n", c.Name, key)
 	return nil
 }
 
-func adminListClients(args []string) error {
-	// In this minimal CLI we read clients from config and print names.
-	cfgPath := firstNonEmpty(args, "")
+func listClients(w io.Writer, cfgPath string) error {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		return err
 	}
-	for name := range cfg.Clients {
-		fmt.Println(name)
+	for _, name := range slices.Sorted(maps.Keys(cfg.Clients)) {
+		fmt.Fprintln(w, name)
 	}
 	return nil
 }
 
-func adminUsage(args []string) error {
-	// Read the audit store and print per-account counts for the current
-	// windows (day + month) from the limiter state. In this minimal CLI we
-	// report audit counts by status.
-	dbPath := firstNonEmpty(args, "smtp-router.db")
-	ad, err := audit.Open(dbPath)
+func usage(w io.Writer, dbPath string) error {
+	rows, err := auditRows(dbPath, 0)
 	if err != nil {
 		return err
 	}
-	defer ad.Close()
-	rows, err := ad.List(0)
-	if err != nil {
-		return err
-	}
-	byStatus := map[string]int{}
-	byFrom := map[string]int{}
+	byStatus, byFrom := map[string]int{}, map[string]int{}
 	for _, r := range rows {
 		byStatus[r.Status]++
 		byFrom[r.From]++
 	}
-	fmt.Println("by status:")
-	for k, v := range byStatus {
-		fmt.Printf("  %-12s %d\n", k, v)
-	}
-	fmt.Println("by account:")
-	for k, v := range byFrom {
-		fmt.Printf("  %-24s %d\n", k, v)
+	for _, g := range []struct {
+		title  string
+		counts map[string]int
+	}{{"by status", byStatus}, {"by account", byFrom}} {
+		fmt.Fprintln(w, g.title+":")
+		for _, k := range slices.Sorted(maps.Keys(g.counts)) {
+			fmt.Fprintf(w, "  %-24s %d\n", k, g.counts[k])
+		}
 	}
 	return nil
 }
 
-func adminListAudit(args []string) error {
-	dbPath := firstNonEmpty(args, "smtp-router.db")
-	ad, err := audit.Open(dbPath)
-	if err != nil {
-		return err
-	}
-	defer ad.Close()
-	rows, err := ad.List(50)
+func listAudit(w io.Writer, dbPath string, n int) error {
+	rows, err := auditRows(dbPath, n)
 	if err != nil {
 		return err
 	}
 	for _, r := range rows {
-		fmt.Printf("%s %-10s %-20s %-12s %s\n", r.TS, r.Client, r.From, r.Status, r.Provider)
+		fmt.Fprintf(w, "%s %-10s %-24s %-12s %-12s %s\n", r.TS, r.Client, r.From, r.Status, r.Provider, r.Error)
 	}
 	return nil
 }
 
-// Health checks that the audit store is reachable. It is designed to be
-// exec-able by a container healthcheck without any shell or network tools.
-func Health(dbPath string) error {
-	if dbPath == "" {
-		dbPath = "smtp-router.db"
-	}
+func auditRows(dbPath string, n int) ([]audit.Row, error) {
 	ad, err := audit.Open(dbPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer ad.Close()
-	if _, err := ad.Count(""); err != nil {
-		return err
+	return ad.List(n)
+}
+
+// Health checks a running router at url, or only the audit database when url
+// is empty. The container image has no shell or curl, so its health check runs
+// this.
+func Health(w io.Writer, url, dbPath string) error {
+	if url != "" {
+		client := &http.Client{Timeout: 4 * time.Second}
+		resp, err := client.Get(url)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("%s returned %s", url, resp.Status)
+		}
+	} else {
+		ad, err := audit.Open(dbPath)
+		if err != nil {
+			return err
+		}
+		defer ad.Close()
+		if _, err := ad.Count(""); err != nil {
+			return err
+		}
 	}
-	fmt.Println("ok")
+	fmt.Fprintln(w, "ok")
 	return nil
 }
 
-func firstNonEmpty(args []string, def string) string {
-	for _, a := range args {
-		if a != "" {
-			return a
+func splitList(s string) []string {
+	var out []string
+	for _, v := range strings.Split(s, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
 		}
 	}
-	return def
+	return out
 }

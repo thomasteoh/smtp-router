@@ -10,20 +10,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"strings"
 	"sync"
 )
 
-// Key is a per-client API key.
-type Key struct {
-	Client string
-	Secret string // hashed form
-}
-
 // Auth holds the set of valid client keys.
 type Auth struct {
-	mu      sync.RWMutex
-	byHash  map[string]string // hash(secret) -> client name
+	mu     sync.RWMutex
+	byHash map[string]string // hash(secret) -> client name
 }
 
 // New builds an empty Auth.
@@ -43,6 +36,8 @@ func (a *Auth) Generate(client string) (string, error) {
 		return "", fmt.Errorf("generate key: %w", err)
 	}
 	secret := base64.RawURLEncoding.EncodeToString(raw)
+	// A client has one key: issuing a new one replaces the old one.
+	a.Revoke(client)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.byHash[hash(secret)] = client
@@ -72,19 +67,16 @@ func (a *Auth) Validate(key string) string {
 	return client
 }
 
-// Clients returns all registered client names.
-func (a *Auth) Clients() []string {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	out := make([]string, 0, len(a.byHash))
-	seen := map[string]bool{}
-	for _, c := range a.byHash {
-		if !seen[c] {
-			seen[c] = true
-			out = append(out, c)
+// Revoke removes every key belonging to a client. The keys stop working
+// immediately.
+func (a *Auth) Revoke(client string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for h, c := range a.byHash {
+		if c == client {
+			delete(a.byHash, h)
 		}
 	}
-	return out
 }
 
 // ValidateUserPass checks an SMTP AUTH user/pass pair against the client
@@ -113,12 +105,4 @@ func hash(s string) string {
 // HashHex returns the hex SHA-256 of a raw key, for storage in config.
 func HashHex(raw string) string {
 	return hash(raw)
-}
-
-// Redact returns a display-safe form of a key (first 8 chars + …), for logs.
-func Redact(key string) string {
-	if len(key) <= 8 {
-		return "[redacted]"
-	}
-	return strings.TrimSpace(key[:4]) + "…"
 }

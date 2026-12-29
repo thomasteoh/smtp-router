@@ -1,42 +1,39 @@
 # Contributing
 
-Thanks for contributing to smtp-router. This is a small, focused Go project;
-please keep changes consistent with the existing style and scope.
+Bug fixes and security hardening are always welcome. For a new feature, open an issue first so we can agree that it fits. The README lists what the router deliberately doesn't do.
 
-## Setup
+## Set up
+
+You need the Go version in `go.mod` or later. There's no C code and nothing else to install.
 
 ```sh
-go build ./...
-go test ./...
+make test    # tests with the race detector
+make lint    # gofmt, vet, staticcheck, gosec
+make build   # ./smtp-router
 ```
 
-Use the Go version pinned in `go.mod`. Run `go vet ./...` before opening a PR.
+## Where things are
 
-## What to change
+| Path | What it does |
+| --- | --- |
+| `cmd/smtp-router` | flags and command dispatch |
+| `internal/cli` | wiring, startup and shutdown, admin commands |
+| `internal/server` | HTTP API and the send pipeline |
+| `internal/smtprelay` | SMTP listener and message parsing |
+| `internal/provider` | delivery to SMTP and API upstreams |
+| `internal/queue` | persistent queue and workers |
+| `internal/rules`, `internal/ratelimit`, `internal/auth` | sender rules, quotas, client keys |
+| `internal/oidc`, `internal/portal`, `web` | admin login and console |
+| `internal/audit`, `internal/webhook` | send log and notifications |
 
-- **Bug fixes and security hardening** are welcome and reviewed first.
-- **Features** must fit the scope: it is an outbound email *router* — no
-  mailbox, IMAP, or inbound (MX) mail, no spam filtering, no DKIM signing at
-  this layer, and no web UI (CLI + API only).
-- Keep the audit log metadata-only: never log or store message content.
-
-## Tests
-
-Every fix should come with a regression test where practical. The test suite
-must stay green under `go test -race ./...` — the race detector is part of CI.
+HTTP and SMTP must follow the same policy. Permission checks belong in `Server.authorise`, which both of them call.
 
 ## Pull requests
 
-- Open a PR against `main`.
-- Describe the change and why (not just what).
-- Reference any security issue in the description if it's a fix.
+- Add a test that fails without your fix.
+- Never log or store message content outside the queue.
+- Use `example.com` addresses in tests and docs.
+- Write commit subjects as [Conventional Commits](https://www.conventionalcommits.org), such as `fix: refuse empty recipients`.
+- Note user-visible changes in `CHANGELOG.md`.
 
-## Reporting security issues
-
-See `SECURITY.md`. Do not open a public issue for a security bug; email the
-maintainer per that file.
-
-## Code of conduct
-
-Be respectful and constructive. This is a small project with a small set of
-maintainers — assume good faith and keep reviews civil.
+Contributions are licensed under Apache 2.0, like the rest of the project. Be civil and assume good faith.

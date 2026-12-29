@@ -5,6 +5,7 @@
 package ratelimit
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -17,7 +18,9 @@ const (
 	WindowMonth Window = "month"
 )
 
-// Limiter tracks per-account usage in the two windows.
+// Limiter tracks per-account usage in the two windows. Account names are
+// matched without regard to case. State lives in memory; Seed restores it from
+// the audit log at startup.
 type Limiter struct {
 	mu sync.Mutex
 	// accounts maps account -> {window -> {periodKey, count}}
@@ -62,6 +65,7 @@ func (l *Limiter) Allow(account string, dayLimit, monthLimit int) bool {
 	dKey := now.Format("2006-01-02")
 	mKey := now.Format("2006-01")
 
+	account = strings.ToLower(account)
 	st := l.accounts[account]
 	if st == nil {
 		st = &accountState{}
@@ -87,15 +91,34 @@ func (l *Limiter) Allow(account string, dayLimit, monthLimit int) bool {
 	return true
 }
 
-// Usage returns the current counts for an account in each window.
+// Seed sets the counts for an account in the current day and month.
+func (l *Limiter) Seed(account string, day, month int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now().UTC()
+	l.accounts[strings.ToLower(account)] = &accountState{
+		day:   periodCount{period: now.Format("2006-01-02"), count: day},
+		month: periodCount{period: now.Format("2006-01"), count: month},
+	}
+}
+
+// Usage returns the counts for an account in the current day and month.
 func (l *Limiter) Usage(account string) (day, month int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	st := l.accounts[account]
+	st := l.accounts[strings.ToLower(account)]
 	if st == nil {
 		return 0, 0
 	}
-	return st.day.count, st.month.count
+	// A counter left over from an earlier window reads as zero.
+	now := l.now().UTC()
+	if st.day.period == now.Format("2006-01-02") {
+		day = st.day.count
+	}
+	if st.month.period == now.Format("2006-01") {
+		month = st.month.count
+	}
+	return day, month
 }
 
 // Reset clears all state (for tests or a manual reset).

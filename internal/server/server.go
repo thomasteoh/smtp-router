@@ -5,20 +5,24 @@ package server
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/mail"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/thomasteoh/smtp-router/internal/auth"
 	"github.com/thomasteoh/smtp-router/internal/audit"
+	"github.com/thomasteoh/smtp-router/internal/auth"
 	"github.com/thomasteoh/smtp-router/internal/config"
 	"github.com/thomasteoh/smtp-router/internal/oidc"
 	"github.com/thomasteoh/smtp-router/internal/portal"
@@ -63,9 +67,10 @@ type Server struct {
 
 // New builds a Server. It wires providers from the config.
 func New(cfg *config.Config, au *auth.Auth, ad *audit.Store, lim *ratelimit.Limiter, rl *rules.Rules, hk *webhook.Dispatcher, ov *oidc.Verifier) (*Server, error) {
+	cfg.Normalize()
 	prov := make(map[string]provider.Sender)
 	for _, p := range cfg.Providers {
-		s, err := provider.New(p)
+		s, err := provider.New(p, cfg.Hostname)
 		if err != nil {
 			return nil, fmt.Errorf("provider %q: %w", p.Name, err)
 		}
@@ -74,16 +79,20 @@ func New(cfg *config.Config, au *auth.Auth, ad *audit.Store, lim *ratelimit.Limi
 	// Build per-account weighted round-robin allocators from Allocation lists.
 	alloc := make(map[string]*allocator)
 	for from, a := range cfg.Accounts {
-		if len(a.Allocation) == 0 {
-			continue
+		if len(a.Allocation) > 0 {
+			alloc[from] = accountAllocator(a)
 		}
-		choices := make([]providerChoice, 0, len(a.Allocation))
-		for _, e := range a.Allocation {
-			choices = append(choices, providerChoice{name: e.Name, weight: e.Weight})
-		}
-		alloc[from] = newAllocator(choices)
 	}
 	return &Server{cfg: cfg, auth: au, audit: ad, limit: lim, rules: rl, hook: hk, oidc: ov, prov: prov, alloc: alloc}, nil
+}
+
+// accountAllocator builds the provider selector for an account.
+func accountAllocator(a config.Account) *allocator {
+	choices := make([]providerChoice, 0, len(a.Allocation))
+	for _, e := range a.Allocation {
+		choices = append(choices, providerChoice{name: e.Name, weight: e.Weight})
+	}
+	return newAllocator(choices)
 }
 
 // SetQueue attaches an async send pool to the server. When set and enabled,
@@ -106,9 +115,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 
-	// Queue admin endpoints (token/OIDC-gated). Exposed only when the async
-	// queue is enabled, but the routes are registered unconditionally so a
-	// 404 is never a surprise; gateAdmin fails closed when disabled.
+	// Queue admin endpoints. They answer 501 when the queue is disabled.
 	mux.HandleFunc("GET /admin/queue", s.gateAdmin(s.adminQueueStats))
 	mux.HandleFunc("GET /admin/queue/jobs", s.gateAdmin(s.adminQueueJobs))
 	mux.HandleFunc("DELETE /admin/queue/jobs/{id}", s.gateAdmin(s.adminQueueCancel))
@@ -131,8 +138,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/usage", s.gateAdmin(s.adminUsage))
 
 	// Admin web portal (OIDC Connect login flow + HTML console). Mounted only
-	// when a portal is attached; the portal's own /login, /callback, /logout
-	// and /portal routes are exposed regardless of the OIDC verifier state.
+	// when a portal is attached.
 	if s.portal != nil {
 		s.portal.Register(mux)
 	}
@@ -155,64 +161,48 @@ type SendRequest struct {
 
 // SendResult is the response for POST /send.
 type SendResult struct {
-	Status   string `json:"status"` // delivered | rate_limited | denied | error | accepted
-	Provider string `json:"provider,omitempty"`
-	Error    string `json:"error,omitempty"`
-	JobID    int64  `json:"job_id,omitempty"` // queue job id (async only)
+	Status    string `json:"status"` // delivered | rate_limited | denied | error | accepted
+	RequestID string `json:"request_id,omitempty"`
+	Provider  string `json:"provider,omitempty"`
+	Error     string `json:"error,omitempty"`
+	JobID     int64  `json:"job_id,omitempty"` // queue job id (async only)
 }
 
 // Attach is an attachment entry.
-type Attach struct {
-	Filename    string `json:"filename"`
-	ContentB64  string `json:"content_b64"`
-	ContentType string `json:"content_type"`
-}
+type Attach = provider.Attachment
 
-// sanitizeValue rejects CR/LF in a user-supplied value, preventing MIME header
-// injection (e.g. smuggling a Bcc header via Subject).
-func sanitizeValue(v string) error {
-	if strings.ContainsAny(v, "\r\n") {
-		return fmt.Errorf("value contains CR/LF")
+// maxSendBody fits the relay's 25 MiB message limit once base64-encoded.
+const maxSendBody = 35 << 20
+
+// checkRequest validates the shape of a send request.
+func checkRequest(req SendRequest) error {
+	if req.From == "" || len(req.To) == 0 {
+		return errors.New("from and to required")
+	}
+	// CR/LF in a header value would allow header injection, such as adding a
+	// Bcc through the subject.
+	for _, v := range append([]string{req.From, req.Subject, req.RequestID}, req.To...) {
+		if strings.ContainsAny(v, "\r\n") {
+			return errors.New("value contains CR/LF")
+		}
+	}
+	for _, v := range req.To {
+		if _, err := mail.ParseAddress(v); err != nil {
+			return fmt.Errorf("invalid recipient %q", v)
+		}
+	}
+	for _, a := range req.Attachments {
+		if err := provider.ValidateAttachment(a); err != nil {
+			return err
+		}
 	}
 	return nil
-}
-
-// validateAttach checks an attachment for CR/LF and valid base64.
-func validateAttach(a Attach) error {
-	if strings.ContainsAny(a.Filename, "\r\n") || strings.ContainsAny(a.ContentType, "\r\n") {
-		return fmt.Errorf("attachment filename/content-type contains CR/LF")
-	}
-	if strings.ContainsAny(a.Filename, "\"") {
-		return fmt.Errorf("attachment filename contains a quote")
-	}
-	if _, err := base64.StdEncoding.DecodeString(a.ContentB64); err != nil {
-		return fmt.Errorf("attachment content is not valid base64")
-	}
-	return nil
-}
-
-// toQueueAttachments converts server attachments to queue attachments.
-func toQueueAttachments(in []Attach) []queue.Attachment {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]queue.Attachment, 0, len(in))
-	for _, a := range in {
-		out = append(out, queue.Attachment{
-			Filename:    a.Filename,
-			ContentType: a.ContentType,
-			ContentB64:  a.ContentB64,
-		})
-	}
-	return out
 }
 
 // handleSend processes a send request.
 func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	s.reqs.Add(1)
-	// Caller auth via X-API-Key.
-	key := r.Header.Get("X-API-Key")
-	client := s.auth.Validate(key)
+	client := s.auth.Validate(r.Header.Get("X-API-Key"))
 	if client == "" {
 		s.denied.Add(1)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -220,205 +210,192 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req SendRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxSendBody)).Decode(&req); err != nil {
+		code := http.StatusBadRequest
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			code = http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, "bad request: "+err.Error(), code)
+		return
+	}
+	if err := checkRequest(req); err != nil {
 		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if req.From == "" || len(req.To) == 0 {
-		http.Error(w, "from and to required", http.StatusBadRequest)
-		return
+	if req.RequestID == "" {
+		req.RequestID = randID()
 	}
-	// Reject CR/LF in user-supplied header values (prevents injection).
-	for _, v := range []string{req.From, req.Subject} {
-		if err := sanitizeValue(v); err != nil {
-			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-	}
-	for _, t := range req.To {
-		if err := sanitizeValue(t); err != nil {
-			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-	}
-	for _, a := range req.Attachments {
-		if err := validateAttach(a); err != nil {
-			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-	}
-
-	// Per-client from-binding: a client may only send from the accounts it is
-	// bound to. An empty AllowedFrom means any allowlisted account (default).
-	s.mu.RLock()
-	clientCfg, hasClient := s.cfg.Clients[client]
-	s.mu.RUnlock()
-	if hasClient && len(clientCfg.AllowedFrom) > 0 {
-		allowed := false
-		for _, f := range clientCfg.AllowedFrom {
-			if strings.EqualFold(f, req.From) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			s.record(client, req, audit.StatusDenied, "", req.RequestID)
-			http.Error(w, "client not bound to from address", http.StatusForbidden)
-			return
-		}
-	}
-
-	// Sender rules (allow/deny).
-	if err := s.rules.Check(req.From); err != nil {
-		s.denied.Add(1)
-		s.record(client, req, audit.StatusDenied, "", req.RequestID)
-		if s.hook != nil {
-			s.hook.Fire(r.Context(), webhook.EventDenied, map[string]any{
-				"client": client, "from": req.From, "error": err.Error(),
-			})
-		}
-		http.Error(w, err.Error(), http.StatusForbidden)
-		return
-	}
-
-	// Account must exist for both paths (fail fast before enqueue/deliver).
-	s.mu.RLock()
-	acc, ok := s.cfg.LookupAccount(req.From)
-	s.mu.RUnlock()
-	if !ok {
-		http.Error(w, "account not configured", http.StatusForbidden)
-		return
-	}
-
-	// Async path: when the queue is enabled, enqueue the send and return 202
-	// accepted. Rate limiting is enforced at delivery time by the worker, so
-	// a burst is queued rather than rejected. The client gets a job id.
 	if s.queue != nil {
-		// Resolve the provider once here (the worker re-resolves at delivery
-		// time, but we need a valid provider to accept the job).
-		s.mu.RLock()
-		provName, sender := s.resolveProviderLocked(req.From, acc, req.Provider)
-		s.mu.RUnlock()
-		if provName == "" || sender == nil {
-			http.Error(w, "unknown provider", http.StatusBadRequest)
-			return
-		}
-		s.queued.Add(1)
-		job := queue.Job{
-			RequestID:   req.RequestID,
-			Client:      client,
-			From:        req.From,
-			To:          req.To,
-			Subject:     req.Subject,
-			Body:        req.Body,
-			HTML:        req.HTML,
-			Provider:    provName,
-			Priority:    0,
-			Attachments: toQueueAttachments(req.Attachments),
-		}
-		// Optional per-request priority from the JSON body.
-		if req.Priority > 0 {
-			job.Priority = req.Priority
-		}
-		// Optional scheduled send (queue only). Invalid RFC3339 is rejected.
-		if req.SendAt != "" {
-			t, err := time.Parse(time.RFC3339, req.SendAt)
-			if err != nil {
-				http.Error(w, "bad request: send_at "+err.Error(), http.StatusBadRequest)
-				return
-			}
-			job.SendAt = t
-		}
-		id, err := s.queue.Enqueue(job)
-		if err != nil {
-			s.errors.Add(1)
-			http.Error(w, "enqueue: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, http.StatusAccepted, SendResult{Status: "accepted", Provider: provName, JobID: id})
+		s.enqueue(w, client, req)
 		return
 	}
-
-	// Sync path: delegate to the shared pipeline so HTTP and SMTP behave
-	// identically. s.deliver re-checks rules + account and returns an
-	// HTTP-style code, the status constant, the provider and an error message.
-	status, provName, errMsg, code := s.deliver(r.Context(), client, req)
-	writeJSON(w, code, SendResult{Status: status, Provider: provName, Error: errMsg})
+	// Sending now what the caller asked to send later would be worse than
+	// refusing.
+	if req.SendAt != "" {
+		http.Error(w, "bad request: send_at needs the queue to be enabled", http.StatusBadRequest)
+		return
+	}
+	writeOutcome(w, req, s.deliver(r.Context(), client, req))
 }
 
-// DeliverJob delivers a queued job through its provider, enforcing rate
-// limits at delivery time. It records audit and fires webhooks. On rate-limit
-// refusal it returns a queue.RateLimitedError (the pool re-queues without
-// counting the attempt); on a real delivery failure it returns the error (the
-// pool retries with backoff). It returns the provider name on success.
-func (s *Server) DeliverJob(ctx context.Context, job queue.Job) (string, error) {
-	// Resolve provider: per-request override wins, else weighted allocation,
-	// else account default.
-	s.mu.RLock()
-	acc, ok := s.cfg.LookupAccount(job.From)
-	var provName string
-	if ok {
-		provName, _ = s.resolveProviderLocked(job.From, acc, job.Provider)
+// enqueue accepts a send for later delivery. Quotas are applied when a worker
+// delivers it, so a burst is delayed rather than refused.
+func (s *Server) enqueue(w http.ResponseWriter, client string, req SendRequest) {
+	job := queue.Job{
+		RequestID:   req.RequestID,
+		Client:      client,
+		From:        req.From,
+		To:          req.To,
+		Subject:     req.Subject,
+		Body:        req.Body,
+		HTML:        req.HTML,
+		Priority:    max(req.Priority, 0),
+		Attachments: req.Attachments,
 	}
-	s.mu.RUnlock()
-	if provName == "" {
-		return "", fmt.Errorf("no provider for %q", job.From)
+	if req.SendAt != "" {
+		t, err := time.Parse(time.RFC3339, req.SendAt)
+		if err != nil {
+			http.Error(w, "bad request: send_at "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		job.SendAt = t
 	}
+	acc, err := s.authorise(client, req.From)
+	if err != nil {
+		writeOutcome(w, req, s.deny(client, req.From, req.RequestID, err))
+		return
+	}
+	// The provider is chosen now and stored on the job, so retries use the
+	// same one and the allocation counts each message once.
+	name, sender := s.resolveProvider(acc, req.From, req.Provider)
+	if sender == nil {
+		http.Error(w, "unknown provider", http.StatusBadRequest)
+		return
+	}
+	job.Provider = name
+	id, err := s.queue.Enqueue(job)
+	if err != nil {
+		s.errors.Add(1)
+		code := http.StatusInternalServerError
+		if errors.Is(err, queue.ErrFull) {
+			code = http.StatusServiceUnavailable
+		}
+		http.Error(w, "enqueue: "+err.Error(), code)
+		return
+	}
+	s.queued.Add(1)
+	writeJSON(w, http.StatusAccepted, SendResult{Status: "accepted", RequestID: req.RequestID, Provider: name, JobID: id})
+}
 
-	// Rate limit at delivery time (day + month). Re-queue on refusal.
-	day, month := acc.Rate.Day, acc.Rate.Month
-	if day == 0 && month == 0 {
-		day, month = s.cfg.DefaultRate.Day, s.cfg.DefaultRate.Month
+// outcome is the result of a send.
+type outcome struct {
+	status   string // an audit.Status* value
+	provider string
+	err      error
+	code     int // HTTP status
+}
+
+func writeOutcome(w http.ResponseWriter, req SendRequest, o outcome) {
+	res := SendResult{Status: o.status, RequestID: req.RequestID, Provider: o.provider}
+	if o.err != nil {
+		res.Error = o.err.Error()
 	}
-	if !s.limit.Allow(job.From, day, month) {
+	writeJSON(w, o.code, res)
+}
+
+// authorise decides whether a client may send from an address: the client
+// must exist and be bound to the address, the sender rules must allow it, and
+// an account must be configured for it. Every send goes through here, whether
+// it arrives over HTTP or SMTP.
+func (s *Server) authorise(client, from string) (config.Account, error) {
+	s.mu.RLock()
+	c, known := s.cfg.Clients[client]
+	acc, hasAccount := s.cfg.LookupAccount(from)
+	s.mu.RUnlock()
+	// A client deleted since it authenticated must not lose its binding and
+	// become unrestricted.
+	if !known {
+		return acc, errors.New("unknown client")
+	}
+	if len(c.AllowedFrom) > 0 && !slices.ContainsFunc(c.AllowedFrom, func(f string) bool { return strings.EqualFold(f, from) }) {
+		return acc, errors.New("client not bound to from address")
+	}
+	if err := s.rules.Check(from); err != nil {
+		return acc, err
+	}
+	if !hasAccount {
+		return acc, errors.New("account not configured")
+	}
+	return acc, nil
+}
+
+// deny records a refused send.
+func (s *Server) deny(client, from, requestID string, reason error) outcome {
+	s.denied.Add(1)
+	s.record(client, from, "", audit.StatusDenied, reason.Error(), requestID)
+	s.hook.Fire(webhook.EventDenied, map[string]any{
+		"client": client, "from": from, "request_id": requestID, "error": reason.Error(),
+	})
+	return outcome{status: audit.StatusDenied, err: reason, code: http.StatusForbidden}
+}
+
+// allow applies the account's quota, or the default when it has none.
+func (s *Server) allow(acc config.Account, from string) bool {
+	rate := acc.Rate
+	if rate.Day == 0 && rate.Month == 0 {
+		rate = s.cfg.DefaultRate
+	}
+	return s.limit.Allow(from, rate.Day, rate.Month)
+}
+
+// DeliverJob delivers a queued job. Permissions and quotas are checked again
+// at delivery time, so a rule added after the job was accepted still applies.
+// It returns a queue.RateLimitedError when the quota is used up (the pool
+// waits without counting an attempt), and any other error on failure. The
+// provider name is returned on success.
+func (s *Server) DeliverJob(ctx context.Context, job queue.Job) (string, error) {
+	acc, err := s.authorise(job.Client, job.From)
+	if err != nil {
+		s.deny(job.Client, job.From, job.RequestID, err)
+		return "", &provider.PermanentError{Err: err}
+	}
+	name, sender := s.resolveProvider(acc, job.From, job.Provider)
+	if sender == nil {
+		return "", fmt.Errorf("provider %q not found", job.Provider)
+	}
+	if !s.allow(acc, job.From) {
 		return "", &queue.RateLimitedError{RetryAfter: 15 * time.Minute}
 	}
-
-	// Build the provider message from the job.
 	msg := provider.Message{
-		From:    job.From,
-		To:      job.To,
-		Subject: job.Subject,
-		Body:    job.Body,
-		HTML:    job.HTML,
+		From: job.From, To: job.To, Subject: job.Subject,
+		Body: job.Body, HTML: job.HTML, Attachments: job.Attachments,
 	}
-	for _, a := range job.Attachments {
-		msg.Attachments = append(msg.Attachments, provider.Attachment{
-			Filename:    a.Filename,
-			ContentType: a.ContentType,
-			ContentB64:  a.ContentB64,
-		})
-	}
+	return name, s.attempt(ctx, job.Client, job.RequestID, name, sender, msg, job.LastAttempt)
+}
 
-	// Deliver through the provider.
-	s.mu.RLock()
-	sender, ok := s.prov[provName]
-	s.mu.RUnlock()
-	if !ok || sender == nil {
-		return "", fmt.Errorf("provider %q not found", provName)
-	}
-	if err := sender.Deliver(ctx, msg); err != nil {
-		if s.audit != nil {
-			if rerr := s.audit.RecordProviderStatus(provName, audit.StatusError, err.Error()); rerr != nil {
-				log.Printf("record provider status: %v", rerr)
-			}
+// attempt hands a message to a provider and records the result. final is
+// false when a failure will be retried, in which case the error webhook waits.
+func (s *Server) attempt(ctx context.Context, client, requestID, name string, sender provider.Sender, msg provider.Message, final bool) error {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	event := map[string]any{"client": client, "from": msg.From, "provider": name, "request_id": requestID}
+	err := sender.Deliver(ctx, msg)
+	if err != nil {
+		s.errors.Add(1)
+		s.record(client, msg.From, name, audit.StatusError, err.Error(), requestID)
+		s.recordProvider(name, err)
+		if final || provider.IsPermanent(err) {
+			event["error"] = err.Error()
+			s.hook.Fire(webhook.EventError, event)
 		}
-		return "", err
+		return err
 	}
-
-	// Record success and fire webhook.
-	s.record(job.Client, jobToSendRequest(job), audit.StatusDelivered, "", job.RequestID)
-	if s.audit != nil {
-		if rerr := s.audit.RecordProviderStatus(provName, audit.StatusDelivered, ""); rerr != nil {
-			log.Printf("record provider status: %v", rerr)
-		}
-	}
-	if s.hook != nil {
-		s.hook.Fire(ctx, webhook.EventDelivered, map[string]any{
-			"client": job.Client, "from": job.From, "provider": provName,
-		})
-	}
-	return provName, nil
+	s.delivered.Add(1)
+	s.record(client, msg.From, name, audit.StatusDelivered, "", requestID)
+	s.recordProvider(name, nil)
+	s.hook.Fire(webhook.EventDelivered, event)
+	return nil
 }
 
 // Validate validates an SMTP AUTH user/pass pair against the client
@@ -428,220 +405,98 @@ func (s *Server) Validate(user, pass string) string {
 	return s.auth.ValidateUserPass(user, pass)
 }
 
-// Deliver delivers a fully-parsed SMTP message on behalf of an
-// authenticated client. It satisfies smtprelay.Deliverer. The SMTP path uses
-// the exact same rules / rate-limit / provider / audit / webhook pipeline as
-// the HTTP /send path. It returns an SMTP-style status code (250 success,
-// 550 refused, 451 temporary) and a message for the client.
+// Deliver sends a message received over SMTP for an authenticated client. It
+// satisfies smtprelay.Deliverer. The sending application is waiting on the
+// connection, so this path never uses the queue.
 func (s *Server) Deliver(ctx context.Context, client string, msg smtprelay.RelayMessage) (int, string) {
-	req := SendRequest{
-		RequestID: "smtp-" + randID(),
-		From:      msg.From,
-		To:        msg.To,
-		Subject:   msg.Subject,
-		Body:      msg.Body,
-		HTML:      msg.HTML, // extracted from the multipart body, if present
-		Provider:  "",
-	}
-	// Reuse the shared synchronous pipeline. The SMTP path never uses the
-	// async queue (a client is waiting on the wire), so we force the sync
-	// path regardless of queue config.
-	status, _, errMsg, _ := s.deliver(ctx, client, req)
-	if status == "" {
-		status = audit.StatusError
-	}
-	switch status {
-	case audit.StatusDelivered:
+	s.reqs.Add(1)
+	o := s.send(ctx, client, "smtp-"+randID(), "", msg)
+	switch {
+	case o.status == audit.StatusDelivered:
 		return 250, "Message accepted for delivery"
-	case audit.StatusDenied:
-		return 550, errMsg
-	case audit.StatusRateLimited:
+	case o.status == audit.StatusDenied:
+		return 550, o.err.Error()
+	case o.status == audit.StatusRateLimited:
 		return 451, "Temporarily rate limited"
+	case provider.IsPermanent(o.err):
+		return 554, o.err.Error()
 	default:
-		return 451, errMsg
+		return 451, o.err.Error()
 	}
 }
 
-// deliver is the shared synchronous send pipeline used by both the HTTP
-// /send path and the SMTP relay path. It validates rules, resolves the
-// account + provider, enforces rate limits, delivers, and records audit +
-// webhooks. It returns the status constant, the provider name, an error
-// message (empty on success), and an HTTP-style status code.
-func (s *Server) deliver(ctx context.Context, client string, req SendRequest) (status, provName, errMsg string, code int) {
-	// Sender rules (allow/deny).
-	if err := s.rules.Check(req.From); err != nil {
-		s.denied.Add(1)
-		s.record(client, req, audit.StatusDenied, "", req.RequestID)
-		if s.hook != nil {
-			s.hook.Fire(ctx, webhook.EventDenied, map[string]any{
-				"client": client, "from": req.From, "error": err.Error(),
-			})
-		}
-		return audit.StatusDenied, "", err.Error(), http.StatusForbidden
-	}
+// deliver sends an HTTP request's message synchronously.
+func (s *Server) deliver(ctx context.Context, client string, req SendRequest) outcome {
+	return s.send(ctx, client, req.RequestID, req.Provider, provider.Message{
+		From: req.From, To: req.To, Subject: req.Subject,
+		Body: req.Body, HTML: req.HTML, Attachments: req.Attachments,
+	})
+}
 
-	// Resolve account + provider (read-only config access under RLock).
-	s.mu.RLock()
-	acc, ok := s.cfg.LookupAccount(req.From)
-	var sender provider.Sender
-	if ok {
-		provName, sender = s.resolveProviderLocked(req.From, acc, req.Provider)
+// send is the synchronous pipeline shared by HTTP and SMTP: authorise, choose
+// a provider, apply the quota, deliver, record.
+func (s *Server) send(ctx context.Context, client, requestID, override string, msg provider.Message) outcome {
+	acc, err := s.authorise(client, msg.From)
+	if err != nil {
+		return s.deny(client, msg.From, requestID, err)
 	}
-	s.mu.RUnlock()
-	if !ok {
-		s.record(client, req, audit.StatusDenied, "", req.RequestID)
-		if s.hook != nil {
-			s.hook.Fire(ctx, webhook.EventDenied, map[string]any{
-				"client": client, "from": req.From, "error": "account not configured",
-			})
-		}
-		return audit.StatusDenied, "", "account not configured", http.StatusForbidden
-	}
-	if provName == "" || sender == nil {
-		s.record(client, req, audit.StatusError, "unknown provider", req.RequestID)
-		if s.hook != nil {
-			s.hook.Fire(ctx, webhook.EventError, map[string]any{
-				"client": client, "from": req.From, "provider": provName, "error": "unknown provider",
-			})
-		}
-		return audit.StatusError, provName, "unknown provider", http.StatusBadRequest
-	}
-
-	// Rate limit (day + month).
-	dayLimit, monthLimit := acc.Rate.Day, acc.Rate.Month
-	if dayLimit == 0 && monthLimit == 0 {
-		dayLimit, monthLimit = s.cfg.DefaultRate.Day, s.cfg.DefaultRate.Month
-	}
-	if !s.limit.Allow(req.From, dayLimit, monthLimit) {
-		s.rateLimit.Add(1)
-		s.record(client, req, audit.StatusRateLimited, "", req.RequestID)
-		if s.hook != nil {
-			s.hook.Fire(ctx, webhook.EventRateLimited, map[string]any{
-				"client": client, "from": req.From, "provider": provName,
-			})
-		}
-		return audit.StatusRateLimited, provName, "rate limited", http.StatusTooManyRequests
-	}
-
-	// Build the provider message.
-	msg := provider.Message{
-		From:    req.From,
-		To:      req.To,
-		Subject: req.Subject,
-		Body:    req.Body,
-		HTML:    req.HTML,
-	}
-	for _, a := range req.Attachments {
-		msg.Attachments = append(msg.Attachments, provider.Attachment{
-			Filename:    a.Filename,
-			ContentType: a.ContentType,
-			ContentB64:  a.ContentB64,
-		})
-	}
-
-	// Deliver.
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	if err := sender.Deliver(ctx, msg); err != nil {
+	name, sender := s.resolveProvider(acc, msg.From, override)
+	if sender == nil {
 		s.errors.Add(1)
-		s.record(client, req, audit.StatusError, err.Error(), req.RequestID)
-		if s.audit != nil {
-			if rerr := s.audit.RecordProviderStatus(provName, audit.StatusError, err.Error()); rerr != nil {
-				log.Printf("record provider status: %v", rerr)
-			}
-		}
-		if s.hook != nil {
-			s.hook.Fire(ctx, webhook.EventError, map[string]any{
-				"client": client, "from": req.From, "provider": provName, "error": err.Error(),
-			})
-		}
-		return audit.StatusError, provName, err.Error(), http.StatusInternalServerError
+		return outcome{status: audit.StatusError, provider: name, err: errors.New("unknown provider"), code: http.StatusBadRequest}
 	}
-
-	s.delivered.Add(1)
-	s.record(client, req, audit.StatusDelivered, "", req.RequestID)
-	if s.audit != nil {
-		if rerr := s.audit.RecordProviderStatus(provName, audit.StatusDelivered, ""); rerr != nil {
-			log.Printf("record provider status: %v", rerr)
-		}
-	}
-	if s.hook != nil {
-		s.hook.Fire(ctx, webhook.EventDelivered, map[string]any{
-			"client": client, "from": req.From, "provider": provName,
+	if !s.allow(acc, msg.From) {
+		s.rateLimit.Add(1)
+		s.record(client, msg.From, name, audit.StatusRateLimited, "", requestID)
+		s.hook.Fire(webhook.EventRateLimited, map[string]any{
+			"client": client, "from": msg.From, "provider": name, "request_id": requestID,
 		})
+		return outcome{status: audit.StatusRateLimited, provider: name, err: errors.New("rate limited"), code: http.StatusTooManyRequests}
 	}
-	return audit.StatusDelivered, provName, "", http.StatusOK
+	if err := s.attempt(ctx, client, requestID, name, sender, msg, true); err != nil {
+		return outcome{status: audit.StatusError, provider: name, err: err, code: http.StatusInternalServerError}
+	}
+	return outcome{status: audit.StatusDelivered, provider: name, code: http.StatusOK}
 }
 
-// jobToSendRequest converts a queued job back to a SendRequest for audit.
-func jobToSendRequest(j queue.Job) SendRequest {
-	return SendRequest{
-		RequestID:   j.RequestID,
-		From:        j.From,
-		To:          j.To,
-		Subject:     j.Subject,
-		Body:        j.Body,
-		HTML:        j.HTML,
-		Provider:    j.Provider,
-		Attachments: fromQueueAttachments(j.Attachments),
-	}
-}
-
-// fromQueueAttachments converts queue attachments to server attachments.
-func fromQueueAttachments(in []queue.Attachment) []Attach {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]Attach, 0, len(in))
-	for _, a := range in {
-		out = append(out, Attach{Filename: a.Filename, ContentType: a.ContentType, ContentB64: a.ContentB64})
-	}
-	return out
-}
-
-// resolveProviderLocked picks a provider name for an account. Callers hold
-// s.mu (R or W lock). Priority: a per-request override wins, else the
-// account's weighted Allocation (round-robin), else the single Provider.
-// It returns the provider name and its sender; ok is false when the account
-// is not found or no provider resolves.
-func (s *Server) resolveProviderLocked(from string, acc config.Account, override string) (string, provider.Sender) {
+// resolveProvider picks the provider for a send: a per-request override, else
+// the account's weighted allocation, else its single provider. The sender is
+// nil when none resolves.
+func (s *Server) resolveProvider(acc config.Account, from, override string) (string, provider.Sender) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if override != "" {
-		if sender, ok := s.prov[override]; ok {
-			return override, sender
-		}
-		return "", nil
+		return override, s.prov[override]
 	}
-	// Weighted round-robin allocation, if configured for this account.
-	if al, ok := s.alloc[from]; ok && al != nil {
-		name, err := al.pick()
-		if err == nil {
-			if sender, ok := s.prov[name]; ok {
-				return name, sender
-			}
+	if al := s.alloc[strings.ToLower(from)]; al != nil {
+		if name, err := al.pick(); err == nil && s.prov[name] != nil {
+			return name, s.prov[name]
 		}
 	}
-	// Fallback to single provider.
-	if acc.Provider != "" {
-		if sender, ok := s.prov[acc.Provider]; ok {
-			return acc.Provider, sender
-		}
-	}
-	return "", nil
+	return acc.Provider, s.prov[acc.Provider]
 }
 
 // record writes an audit row for a send.
-func (s *Server) record(client string, req SendRequest, status, errMsg, requestID string) {
+func (s *Server) record(client, from, prov, status, errMsg, requestID string) {
 	if s.audit == nil {
 		return
 	}
-	provName := req.Provider
-	s.mu.RLock()
-	if acc, ok := s.cfg.LookupAccount(req.From); ok && acc.Provider != "" {
-		provName = acc.Provider
-	}
-	s.mu.RUnlock()
-	if err := s.audit.Record(client, req.From, provName, status, errMsg, requestID); err != nil {
+	if err := s.audit.Record(client, from, prov, status, errMsg, requestID); err != nil {
 		log.Printf("audit: %v", err)
+	}
+}
+
+// recordProvider stores a provider's latest delivery result.
+func (s *Server) recordProvider(name string, err error) {
+	if s.audit == nil {
+		return
+	}
+	status, msg := audit.StatusDelivered, ""
+	if err != nil {
+		status, msg = audit.StatusError, err.Error()
+	}
+	if err := s.audit.RecordProviderStatus(name, status, msg); err != nil {
+		log.Printf("record provider status: %v", err)
 	}
 }
 
@@ -696,14 +551,7 @@ func (s *Server) adminQueueJobs(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "queue disabled", http.StatusNotImplemented)
 		return
 	}
-	status := r.URL.Query().Get("status")
-	n := 0
-	_, _ = fmt.Sscanf(r.URL.Query().Get("n"), "%d", &n)
-	if n < 0 || n > 500 {
-		n = 50
-	}
-	// The pool wraps the store; expose a List through the pool accessor.
-	jobs, err := s.queue.List(n, status)
+	jobs, err := s.queue.List(limitParam(r, 50, 500), r.URL.Query().Get("status"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -718,9 +566,11 @@ func (s *Server) adminQueueCancel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "queue disabled", http.StatusNotImplemented)
 		return
 	}
-	idStr := r.PathValue("id")
-	var id int64
-	_, _ = fmt.Sscanf(idStr, "%d", &id)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		http.Error(w, "bad job id", http.StatusBadRequest)
+		return
+	}
 	ok, err := s.queue.Cancel(id)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -733,47 +583,45 @@ func (s *Server) adminQueueCancel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
 }
 
-// gateAdmin wraps an admin handler with token or OIDC auth. It fails closed:
-// if neither a token nor an OIDC verifier is configured, admin access is
-// refused (never open).
+// limitParam reads the ?n= row limit. Missing or out-of-range values get def.
+func limitParam(r *http.Request, def, most int) int {
+	n, err := strconv.Atoi(r.URL.Query().Get("n"))
+	if err != nil || n < 1 || n > most {
+		return def
+	}
+	return n
+}
+
+// gateAdmin wraps an admin handler. A request gets in with the admin token, a
+// console session, or a token from the OIDC provider carrying the admin role.
+// It fails closed: with none of them configured, access is refused.
 func (s *Server) gateAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if s.cfg.AdminToken != "" && tok != "" && subtleEq(tok, s.cfg.AdminToken) {
-			next(w, r)
+		if !s.isAdmin(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		// Fall back to OIDC if configured. The portal sends the access token
-		// as Bearer (it outlives the 1h ID token, so admin calls don't 401
-		// mid-session). Try the access-token verify first, then the ID token.
-		if s.oidc != nil && s.cfg.OIDC != nil && tok != "" {
-			if _, admin, err := s.oidc.VerifyAccess(r.Context(), tok); err == nil && admin {
-				next(w, r)
-				return
-			} else {
-				log.Printf("gateAdmin VerifyAccess: admin=%v err=%v", admin, err)
-			}
-			if _, admin, err := s.oidc.Verify(r.Context(), tok); err == nil && admin {
-				next(w, r)
-				return
-			} else {
-				log.Printf("gateAdmin Verify(id): admin=%v err=%v", admin, err)
-			}
-		}
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		next(w, r)
 	}
 }
 
-// subtleEq compares two tokens in constant time.
-func subtleEq(a, b string) bool {
-	if len(a) != len(b) {
+func (s *Server) isAdmin(r *http.Request) bool {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || tok == "" {
+		return s.portal != nil && s.portal.Authorized(r)
+	}
+	if s.cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.AdminToken)) == 1 {
+		return true
+	}
+	if s.oidc == nil || s.cfg.OIDC == nil {
 		return false
 	}
-	var v byte
-	for i := 0; i < len(a); i++ {
-		v |= a[i] ^ b[i]
+	// ID tokens also pass this check: their audience is always the client.
+	_, admin, err := s.oidc.VerifyAccess(r.Context(), tok)
+	if err != nil {
+		log.Printf("admin token refused: %v", err)
 	}
-	return v == 0
+	return err == nil && admin
 }
 
 // adminAddProvider adds a provider (admin). It accepts a provider JSON body
@@ -784,16 +632,27 @@ func (s *Server) adminAddProvider(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	sender, err := provider.New(p)
+	if err := p.Validate(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	sender, err := provider.New(p, s.cfg.Hostname)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	s.mu.Lock()
-	s.cfg.Providers = append(s.cfg.Providers, p)
+	// Adding a provider under an existing name replaces it.
+	if old := s.cfg.ProviderNamed(p.Name); old != nil {
+		*old = p
+	} else {
+		s.cfg.Providers = append(s.cfg.Providers, p)
+	}
 	s.prov[p.Name] = sender
 	s.mu.Unlock()
-	s.persistConfig()
+	if !s.persistConfig(w) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "provider": p.Name})
 }
 
@@ -809,31 +668,55 @@ func (s *Server) adminAddAccount(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "from and provider (or allocation) required", http.StatusBadRequest)
 		return
 	}
+	if _, err := mail.ParseAddress(a.From); err != nil {
+		http.Error(w, "from is not a valid address", http.StatusBadRequest)
+		return
+	}
+	a.From = strings.ToLower(a.From)
 	s.mu.Lock()
+	// An unknown name here would also stop the router from starting again.
+	for _, name := range accountProviders(a) {
+		if s.cfg.ProviderNamed(name) == nil {
+			s.mu.Unlock()
+			http.Error(w, fmt.Sprintf("unknown provider %q", name), http.StatusBadRequest)
+			return
+		}
+	}
 	if s.cfg.Accounts == nil {
 		s.cfg.Accounts = make(map[string]config.Account)
 	}
 	s.cfg.Accounts[a.From] = a
 	// Rebuild the allocator for this account from its Allocation list.
 	if len(a.Allocation) > 0 {
-		choices := make([]providerChoice, 0, len(a.Allocation))
-		for _, e := range a.Allocation {
-			choices = append(choices, providerChoice{name: e.Name, weight: e.Weight})
-		}
 		if s.alloc == nil {
 			s.alloc = make(map[string]*allocator)
 		}
-		s.alloc[a.From] = newAllocator(choices)
+		s.alloc[a.From] = accountAllocator(a)
 	} else {
 		delete(s.alloc, a.From)
 	}
 	s.mu.Unlock()
-	s.persistConfig()
+	if !s.persistConfig(w) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": a.From})
 }
 
-// adminAddClient generates a new per-client API key (admin). The raw key is
-// returned once; only its hash is stored and persisted.
+// accountProviders lists every provider an account can use.
+func accountProviders(a config.Account) []string {
+	var out []string
+	if a.Provider != "" {
+		out = append(out, a.Provider)
+	}
+	for _, e := range a.Allocation {
+		out = append(out, e.Name)
+	}
+	return out
+}
+
+// adminAddClient generates an API key for a client (admin). The raw key is
+// returned once; only its hash is stored. Adding a client that already exists
+// replaces its key.
 func (s *Server) adminAddClient(w http.ResponseWriter, r *http.Request) {
 	var c config.Client
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&c); err != nil {
@@ -853,22 +736,25 @@ func (s *Server) adminAddClient(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Clients == nil {
 		s.cfg.Clients = make(map[string]config.Client)
 	}
-	s.cfg.Clients[c.Name] = config.Client{Name: c.Name, Key: hashKey(raw), Note: c.Note, AllowedFrom: c.AllowedFrom}
+	s.cfg.Clients[c.Name] = config.Client{Name: c.Name, Key: auth.HashHex(raw), Note: c.Note, AllowedFrom: c.AllowedFrom}
 	s.mu.Unlock()
-	s.persistConfig()
+	if !s.persistConfig(w) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "client": c.Name, "key": raw})
 }
 
 // adminAddRule adds an allowlist or denylist entry (admin) and persists it.
 func (s *Server) adminAddRule(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Action string   `json:"action"` // "allow" or "deny"
-		Rule   string   `json:"rule"`
+		Action string `json:"action"` // "allow" or "deny"
+		Rule   string `json:"rule"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	req.Rule = strings.TrimSpace(req.Rule)
 	if req.Rule == "" || (req.Action != "allow" && req.Action != "deny") {
 		http.Error(w, "action (allow|deny) and rule required", http.StatusBadRequest)
 		return
@@ -880,8 +766,11 @@ func (s *Server) adminAddRule(w http.ResponseWriter, r *http.Request) {
 	case "deny":
 		s.cfg.Denylist = append(s.cfg.Denylist, req.Rule)
 	}
+	s.rules.Set(s.cfg.Allowlist, s.cfg.Denylist)
 	s.mu.Unlock()
-	s.persistConfig()
+	if !s.persistConfig(w) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": req.Action, "rule": req.Rule})
 }
 
@@ -922,12 +811,21 @@ func (s *Server) adminListProviders(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminDeleteProvider(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	s.mu.Lock()
+	for from, a := range s.cfg.Accounts {
+		if slices.Contains(accountProviders(a), name) {
+			s.mu.Unlock()
+			http.Error(w, fmt.Sprintf("provider is used by account %q", from), http.StatusConflict)
+			return
+		}
+	}
 	for i := range s.cfg.Providers {
 		if s.cfg.Providers[i].Name == name {
 			s.cfg.Providers = append(s.cfg.Providers[:i], s.cfg.Providers[i+1:]...)
 			delete(s.prov, name)
 			s.mu.Unlock()
-			s.persistConfig()
+			if !s.persistConfig(w) {
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "provider": name})
 			return
 		}
@@ -936,50 +834,54 @@ func (s *Server) adminDeleteProvider(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "provider not found", http.StatusNotFound)
 }
 
-// adminTestProvider sends a minimal test message through the named provider
-// (admin) and records the outcome as the provider's latest status. It is the
-// way to validate a provider when it is added (or re-validate it later). The
-// test message is small and self-addressed so it never leaks to a third
-// party: the recipient is the same as the From address.
+// adminTestProvider sends a small test message through a provider (admin) and
+// records the result as the provider's latest status. The message goes from an
+// account that uses the provider to itself, or to the address in an optional
+// {"to": "..."} body. It does not count towards the account's quota.
 func (s *Server) adminTestProvider(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+	var req struct {
+		To string `json:"to"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
 	s.mu.RLock()
-	sender, ok := s.prov[name]
-	if !ok || sender == nil {
-		s.mu.RUnlock()
+	sender := s.prov[name]
+	from := ""
+	for f, a := range s.cfg.Accounts {
+		// Pick the first by name, so repeated tests use the same account.
+		if slices.Contains(accountProviders(a), name) && (from == "" || f < from) {
+			from = f
+		}
+	}
+	s.mu.RUnlock()
+	if sender == nil {
 		http.Error(w, "provider not found", http.StatusNotFound)
 		return
 	}
-	// Use the provider's own From as the test recipient (a self-test). If the
-	// account is configured, prefer its From address.
-	from := name + "@test.local"
-	if acc, ok := s.cfg.LookupAccount(name); ok && acc.From != "" {
-		from = acc.From
+	if from == "" {
+		http.Error(w, "no account uses this provider, add one before testing", http.StatusConflict)
+		return
 	}
-	s.mu.RUnlock()
-
+	if req.To == "" {
+		req.To = from
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	msg := provider.Message{
+	err := sender.Deliver(ctx, provider.Message{
 		From:    from,
-		To:      []string{from},
+		To:      []string{req.To},
 		Subject: "smtp-router provider test",
-		Body:    "provider connectivity test",
-	}
-	status := audit.StatusDelivered
-	errMsg := ""
-	if err := sender.Deliver(ctx, msg); err != nil {
-		status = audit.StatusError
-		errMsg = err.Error()
-	}
-	if s.audit != nil {
-		if err := s.audit.RecordProviderStatus(name, status, errMsg); err != nil {
-			log.Printf("record provider status: %v", err)
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": status == audit.StatusDelivered, "status": status, "error": errMsg,
+		Body:    "This is a test message from smtp-router.",
 	})
+	s.recordProvider(name, err)
+	res := map[string]any{"ok": err == nil, "status": audit.StatusDelivered, "error": "", "from": from, "to": req.To}
+	if err != nil {
+		res["status"], res["error"] = audit.StatusError, err.Error()
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // adminListAccounts lists the configured accounts (admin).
@@ -988,7 +890,7 @@ func (s *Server) adminListAccounts(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(s.cfg.Accounts))
 	for from, a := range s.cfg.Accounts {
 		out = append(out, map[string]any{
-			"from": from, "provider": a.Provider,
+			"from": from, "provider": a.Provider, "allocation": a.Allocation,
 			"rate": map[string]int{"day": a.Rate.Day, "month": a.Rate.Month},
 		})
 	}
@@ -998,7 +900,7 @@ func (s *Server) adminListAccounts(w http.ResponseWriter, r *http.Request) {
 
 // adminDeleteAccount removes an account by from address (admin) and persists.
 func (s *Server) adminDeleteAccount(w http.ResponseWriter, r *http.Request) {
-	from := r.PathValue("from")
+	from := strings.ToLower(r.PathValue("from"))
 	s.mu.Lock()
 	if _, ok := s.cfg.Accounts[from]; !ok {
 		s.mu.Unlock()
@@ -1008,7 +910,9 @@ func (s *Server) adminDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	delete(s.cfg.Accounts, from)
 	delete(s.alloc, from)
 	s.mu.Unlock()
-	s.persistConfig()
+	if !s.persistConfig(w) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": from})
 }
 
@@ -1033,8 +937,11 @@ func (s *Server) adminDeleteClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delete(s.cfg.Clients, name)
+	s.auth.Revoke(name)
 	s.mu.Unlock()
-	s.persistConfig()
+	if !s.persistConfig(w) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "client": name})
 }
 
@@ -1072,14 +979,17 @@ func (s *Server) adminDeleteRule(w http.ResponseWriter, r *http.Request) {
 	case "deny":
 		s.cfg.Denylist = removeStr(s.cfg.Denylist, req.Rule)
 	}
+	s.rules.Set(s.cfg.Allowlist, s.cfg.Denylist)
 	s.mu.Unlock()
-	s.persistConfig()
+	if !s.persistConfig(w) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": req.Action, "rule": req.Rule})
 }
 
 // removeStr removes every occurrence of v from a slice.
 func removeStr(in []string, v string) []string {
-	out := in[:0]
+	out := make([]string, 0, len(in))
 	for _, s := range in {
 		if s != v {
 			out = append(out, s)
@@ -1088,32 +998,27 @@ func removeStr(in []string, v string) []string {
 	return out
 }
 
-// persistConfig saves the in-memory config to disk when a path is set.
-func (s *Server) persistConfig() {
+// persistConfig saves the in-memory config to disk when a path is set. On
+// failure it answers the request and returns false: the change is live but
+// would be lost on restart, and the admin has to know.
+func (s *Server) persistConfig(w http.ResponseWriter) bool {
 	if s.cfgPath == "" {
-		return
+		return true
 	}
 	s.mu.RLock()
 	err := s.cfg.Save(s.cfgPath)
 	s.mu.RUnlock()
 	if err != nil {
 		log.Printf("persist config: %v", err)
+		http.Error(w, "the change is active but could not be saved, so it will be lost on restart: "+err.Error(), http.StatusInternalServerError)
+		return false
 	}
-}
-
-// hashKey returns the hex SHA-256 of a raw key, for storage.
-func hashKey(raw string) string {
-	return auth.HashHex(raw)
+	return true
 }
 
 // adminListAudit lists recent audit rows.
 func (s *Server) adminListAudit(w http.ResponseWriter, r *http.Request) {
-	n := 0
-	_, _ = fmt.Sscanf(r.URL.Query().Get("n"), "%d", &n)
-	if n < 0 || n > 1000 {
-		n = 100
-	}
-	rows, err := s.audit.List(n)
+	rows, err := s.audit.List(limitParam(r, 100, 1000))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1143,6 +1048,6 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 // no client-supplied request_id).
 func randID() string {
 	b := make([]byte, 8)
-	_, _ = rand.Read(b)
+	_, _ = rand.Read(b) // never fails since Go 1.24
 	return hex.EncodeToString(b)
 }

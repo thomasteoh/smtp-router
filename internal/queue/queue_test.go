@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/thomasteoh/smtp-router/internal/provider"
 )
 
 // mkStore opens an in-memory queue store.
@@ -22,7 +24,7 @@ func mkStore(t *testing.T) *Store {
 func TestEnqueueClaimDeliver(t *testing.T) {
 	s := mkStore(t)
 	defer s.Close()
-	id, err := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}, Subject: "s"})
+	id, err := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}, Subject: "s"})
 	if err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
@@ -48,10 +50,10 @@ func TestPriorityOrdering(t *testing.T) {
 	s := mkStore(t)
 	defer s.Close()
 	// Enqueue low first, then high — high must be claimed first.
-	if _, err := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}, Priority: 1}); err != nil {
+	if _, err := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}, Priority: 1}); err != nil {
 		t.Fatalf("enqueue low: %v", err)
 	}
-	highID, err := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}, Priority: 10})
+	highID, err := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}, Priority: 10})
 	if err != nil {
 		t.Fatalf("enqueue high: %v", err)
 	}
@@ -67,8 +69,8 @@ func TestPriorityOrdering(t *testing.T) {
 func TestFIFOWithinPriority(t *testing.T) {
 	s := mkStore(t)
 	defer s.Close()
-	first, _ := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}, Priority: 5})
-	second, _ := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}, Priority: 5})
+	first, _ := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}, Priority: 5})
+	second, _ := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}, Priority: 5})
 	jobs, _ := s.Claim(10, time.Now().UTC())
 	if jobs[0].ID != first || jobs[1].ID != second {
 		t.Fatalf("FIFO broken: got %d,%d want %d,%d", jobs[0].ID, jobs[1].ID, first, second)
@@ -79,7 +81,7 @@ func TestScheduledNotReady(t *testing.T) {
 	s := mkStore(t)
 	defer s.Close()
 	future := time.Now().UTC().Add(time.Hour)
-	if _, err := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}, SendAt: future}); err != nil {
+	if _, err := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}, SendAt: future}); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
 	// Not ready now.
@@ -97,7 +99,7 @@ func TestScheduledNotReady(t *testing.T) {
 func TestRequeueAndDead(t *testing.T) {
 	s := mkStore(t)
 	defer s.Close()
-	id, _ := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}})
+	id, _ := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}})
 	var jobs []Job
 	_, _ = s.Claim(10, time.Now().UTC())
 	// Requeue after a failure: attempt increments, next_attempt set.
@@ -128,7 +130,7 @@ func TestRequeueAndDead(t *testing.T) {
 func TestRateLimitedRequeueDoesNotCountAttempt(t *testing.T) {
 	s := mkStore(t)
 	defer s.Close()
-	id, _ := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}})
+	id, _ := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}})
 	_, _ = s.Claim(10, time.Now().UTC())
 	if err := s.RequeueRateLimited(id, time.Now().UTC().Add(time.Hour)); err != nil {
 		t.Fatalf("requeue rate limited: %v", err)
@@ -143,7 +145,7 @@ func TestRateLimitedRequeueDoesNotCountAttempt(t *testing.T) {
 func TestRecoverStaleRunning(t *testing.T) {
 	s := mkStore(t)
 	defer s.Close()
-	id, _ := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}})
+	id, _ := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}})
 	_ = id
 	// Claim leaves it running; simulate a crash.
 	jobs, _ := s.Claim(10, time.Now().UTC())
@@ -171,7 +173,7 @@ func TestRecoverStaleRunning(t *testing.T) {
 func TestCancel(t *testing.T) {
 	s := mkStore(t)
 	defer s.Close()
-	id, _ := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}})
+	id, _ := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}})
 	ok, err := s.Cancel(id)
 	if err != nil || !ok {
 		t.Fatalf("cancel: ok=%v err=%v", ok, err)
@@ -180,7 +182,7 @@ func TestCancel(t *testing.T) {
 		t.Fatalf("dead = %d, want 1", n)
 	}
 	// A running job cannot be cancelled.
-	id2, _ := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}})
+	id2, _ := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}})
 	jobs, _ := s.Claim(10, time.Now().UTC())
 	if len(jobs) != 1 || jobs[0].ID != id2 {
 		t.Fatalf("claim: got %d jobs, want 1 with id %d", len(jobs), id2)
@@ -209,7 +211,7 @@ func TestPoolDeliverAndRetry(t *testing.T) {
 	p := NewPool(s, Config{Workers: 1, MaxRetries: 3, RetryBase: time.Millisecond}, deliver)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	id, _ := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}})
+	id, _ := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}})
 	_ = id
 	go p.Run(ctx)
 	// Wait for the job to be delivered.
@@ -237,7 +239,7 @@ func TestPoolRateLimitedRequeue(t *testing.T) {
 	p := NewPool(s, Config{Workers: 1, MaxRetries: 3}, deliver)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	id, _ := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}})
+	id, _ := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}})
 	_ = id
 	go p.Run(ctx)
 	time.Sleep(300 * time.Millisecond)
@@ -259,7 +261,7 @@ func TestPoolDeadOnExhaustion(t *testing.T) {
 	p := NewPool(s, Config{Workers: 1, MaxRetries: 2, RetryBase: time.Millisecond}, deliver)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	id, _ := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}})
+	id, _ := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}})
 	_ = id
 	go p.Run(ctx)
 	deadline := time.Now().Add(5 * time.Second)
@@ -282,7 +284,7 @@ func TestPoolRecoverOnStart(t *testing.T) {
 	}
 	p := NewPool(s, Config{Workers: 1}, deliver)
 	// Simulate a previous run's running job.
-	id, _ := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}})
+	id, _ := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}})
 	_ = id
 	jobs, _ := s.Claim(10, time.Now().UTC())
 	_ = jobs
@@ -307,7 +309,7 @@ func TestPoolStats(t *testing.T) {
 	s := mkStore(t)
 	defer s.Close()
 	p := NewPool(s, Config{Workers: 2, MaxRetries: 4, Batch: 5}, func(ctx context.Context, j Job) (string, error) { return "smtp", nil })
-	id, _ := s.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}})
+	id, _ := s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}})
 	_ = id
 	st, err := p.Stats()
 	if err != nil {
@@ -324,20 +326,67 @@ func TestPoolEnqueueMaxSize(t *testing.T) {
 	s := mkStore(t)
 	defer s.Close()
 	p := NewPool(s, Config{MaxSize: 2}, func(ctx context.Context, j Job) (string, error) { return "smtp", nil })
-	if _, err := p.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}}); err != nil {
+	if _, err := p.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}}); err != nil {
 		t.Fatalf("first enqueue: %v", err)
 	}
-	if _, err := p.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}}); err != nil {
+	if _, err := p.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}}); err != nil {
 		t.Fatalf("second enqueue: %v", err)
 	}
-	if _, err := p.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}}); err == nil {
+	if _, err := p.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}}); err == nil {
 		t.Fatal("third enqueue should be rejected when MaxSize=2")
 	} else if !strings.Contains(err.Error(), "queue full") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	// MaxSize 0 = unlimited.
 	p0 := NewPool(s, Config{MaxSize: 0}, func(ctx context.Context, j Job) (string, error) { return "smtp", nil })
-	if _, err := p0.Enqueue(Job{Client: "c", From: "a@h.com", To: []string{"b@h.com"}}); err != nil {
+	if _, err := p0.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}}); err != nil {
 		t.Fatalf("MaxSize=0 should be unlimited: %v", err)
+	}
+}
+
+// TestContentClearedWhenFinished verifies message content does not outlive
+// the job.
+func TestContentClearedWhenFinished(t *testing.T) {
+	s := mkStore(t)
+	defer s.Close()
+	job := Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}, Subject: "s", Body: "b", HTML: "h",
+		Attachments: []Attachment{{Filename: "f", ContentB64: "aGk="}}}
+	done, _ := s.Enqueue(job)
+	cancelled, _ := s.Enqueue(job)
+	if _, err := s.Cancel(cancelled); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Claim(1, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(done, StatusDelivered, ""); err != nil {
+		t.Fatal(err)
+	}
+	jobs, _ := s.List(0, "")
+	for _, j := range jobs {
+		if j.Subject+j.Body+j.HTML != "" || len(j.Attachments) != 0 {
+			t.Fatalf("content kept on a %s job: %+v", j.Status, j)
+		}
+	}
+	if n, err := s.Prune(time.Now().Add(time.Hour)); err != nil || n != 2 {
+		t.Fatalf("pruned = %d %v, want 2", n, err)
+	}
+}
+
+// TestPermanentErrorIsNotRetried verifies the pool gives up at once when
+// retrying cannot help.
+func TestPermanentErrorIsNotRetried(t *testing.T) {
+	s := mkStore(t)
+	defer s.Close()
+	calls := 0
+	p := NewPool(s, Config{Workers: 1, MaxRetries: 5}, func(context.Context, Job) (string, error) {
+		calls++
+		return "", &provider.PermanentError{Err: errors.New("no such user")}
+	})
+	_, _ = s.Enqueue(Job{Client: "c", From: "a@example.com", To: []string{"b@example.com"}})
+	jobs, _ := s.Claim(1, time.Now())
+	p.deliverOne(t.Context(), jobs[0])
+	if n, _ := s.Count(StatusDead); n != 1 || calls != 1 {
+		t.Fatalf("dead = %d, calls = %d", n, calls)
 	}
 }

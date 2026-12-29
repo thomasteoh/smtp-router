@@ -95,7 +95,7 @@ func readResp(t *testing.T, r *bufio.Reader) string {
 }
 
 func TestRequiresAuthBeforeMail(t *testing.T) {
-	auth := testAuth{user: "zulip", pass: "secret"}
+	auth := testAuth{user: "app", pass: "secret"}
 	d := &testDeliver{code: 250}
 	addr := startServer(t, auth, d)
 	c, r, w := dial(t, addr)
@@ -115,7 +115,7 @@ func TestRequiresAuthBeforeMail(t *testing.T) {
 	}
 
 	// MAIL without AUTH must be refused.
-	sendLine(t, w, "MAIL FROM:<noreply@harmonicr.com>")
+	sendLine(t, w, "MAIL FROM:<noreply@example.com>")
 	line := readResp(t, r)
 	if !strings.HasPrefix(line, "530") {
 		t.Fatalf("expected 530 Authentication required, got %q", line)
@@ -123,7 +123,7 @@ func TestRequiresAuthBeforeMail(t *testing.T) {
 }
 
 func TestAuthThenDeliver(t *testing.T) {
-	auth := testAuth{user: "zulip", pass: "secret"}
+	auth := testAuth{user: "app", pass: "secret"}
 	d := &testDeliver{code: 250}
 	addr := startServer(t, auth, d)
 	c, r, w := dial(t, addr)
@@ -139,7 +139,7 @@ func TestAuthThenDeliver(t *testing.T) {
 	}
 
 	// AUTH PLAIN.
-	creds := base64.StdEncoding.EncodeToString([]byte("\x00zulip\x00secret"))
+	creds := base64.StdEncoding.EncodeToString([]byte("\x00app\x00secret"))
 	sendLine(t, w, "AUTH PLAIN "+creds)
 	line := readResp(t, r)
 	if !strings.HasPrefix(line, "235") {
@@ -147,14 +147,14 @@ func TestAuthThenDeliver(t *testing.T) {
 	}
 
 	// MAIL FROM.
-	sendLine(t, w, "MAIL FROM:<noreply@harmonicr.com>")
+	sendLine(t, w, "MAIL FROM:<noreply@example.com>")
 	line = readResp(t, r)
 	if !strings.HasPrefix(line, "250") {
 		t.Fatalf("expected 250 MAIL, got %q", line)
 	}
 
 	// RCPT TO.
-	sendLine(t, w, "RCPT TO:<someone@harmonicr.com>")
+	sendLine(t, w, "RCPT TO:<someone@example.com>")
 	line = readResp(t, r)
 	if !strings.HasPrefix(line, "250") {
 		t.Fatalf("expected 250 RCPT, got %q", line)
@@ -182,10 +182,10 @@ func TestAuthThenDeliver(t *testing.T) {
 	if d.got.From == "" {
 		t.Fatal("deliver not called")
 	}
-	if d.got.From != "noreply@harmonicr.com" {
+	if d.got.From != "noreply@example.com" {
 		t.Fatalf("from = %q", d.got.From)
 	}
-	if len(d.got.To) != 1 || d.got.To[0] != "someone@harmonicr.com" {
+	if len(d.got.To) != 1 || d.got.To[0] != "someone@example.com" {
 		t.Fatalf("to = %v", d.got.To)
 	}
 	if d.got.Subject != "hello" {
@@ -197,7 +197,7 @@ func TestAuthThenDeliver(t *testing.T) {
 }
 
 func TestWrongPasswordRejected(t *testing.T) {
-	auth := testAuth{user: "zulip", pass: "secret"}
+	auth := testAuth{user: "app", pass: "secret"}
 	d := &testDeliver{code: 250}
 	addr := startServer(t, auth, d)
 	c, r, w := dial(t, addr)
@@ -211,7 +211,7 @@ func TestWrongPasswordRejected(t *testing.T) {
 		}
 	}
 
-	creds := base64.StdEncoding.EncodeToString([]byte("\x00zulip\x00wrong"))
+	creds := base64.StdEncoding.EncodeToString([]byte("\x00app\x00wrong"))
 	sendLine(t, w, "AUTH PLAIN "+creds)
 	line := readResp(t, r)
 	if !strings.HasPrefix(line, "535") {
@@ -220,7 +220,7 @@ func TestWrongPasswordRejected(t *testing.T) {
 }
 
 func TestUnknownCommand(t *testing.T) {
-	auth := testAuth{user: "zulip", pass: "secret"}
+	auth := testAuth{user: "app", pass: "secret"}
 	d := &testDeliver{code: 250}
 	addr := startServer(t, auth, d)
 	c, r, w := dial(t, addr)
@@ -234,7 +234,7 @@ func TestUnknownCommand(t *testing.T) {
 }
 
 func TestDotStuffing(t *testing.T) {
-	auth := testAuth{user: "zulip", pass: "secret"}
+	auth := testAuth{user: "app", pass: "secret"}
 	d := &testDeliver{code: 250}
 	addr := startServer(t, auth, d)
 	c, r, w := dial(t, addr)
@@ -247,12 +247,12 @@ func TestDotStuffing(t *testing.T) {
 			break
 		}
 	}
-	creds := base64.StdEncoding.EncodeToString([]byte("\x00zulip\x00secret"))
+	creds := base64.StdEncoding.EncodeToString([]byte("\x00app\x00secret"))
 	sendLine(t, w, "AUTH PLAIN "+creds)
 	_ = readResp(t, r)
-	sendLine(t, w, "MAIL FROM:<noreply@harmonicr.com>")
+	sendLine(t, w, "MAIL FROM:<noreply@example.com>")
 	_ = readResp(t, r)
-	sendLine(t, w, "RCPT TO:<x@harmonicr.com>")
+	sendLine(t, w, "RCPT TO:<x@example.com>")
 	_ = readResp(t, r)
 	sendLine(t, w, "DATA")
 	_ = readResp(t, r)
@@ -274,18 +274,9 @@ func TestDotStuffing(t *testing.T) {
 	}
 }
 
-func TestParseAuthPlain(t *testing.T) {
-	// PLAIN with authzid.
-	enc := base64.StdEncoding.EncodeToString([]byte("\x00user\x00pass"))
-	u, p, ok := parseAuth("PLAIN " + enc)
-	if !ok || u != "user" || p != "pass" {
-		t.Fatalf("got %q %q %v", u, p, ok)
-	}
-}
-
 func TestAuthLoginTwoStep(t *testing.T) {
 	// AUTH LOGIN is two-step: 334 username, 334 password, 235 success.
-	auth := testAuth{user: "zulip", pass: "secret"}
+	auth := testAuth{user: "app", pass: "secret"}
 	d := &testDeliver{code: 250}
 	addr := startServer(t, auth, d)
 	c, r, w := dial(t, addr)
@@ -303,7 +294,7 @@ func TestAuthLoginTwoStep(t *testing.T) {
 	if l := readResp(t, r); !strings.HasPrefix(l, "334") {
 		t.Fatalf("username challenge = %q, want 334", l)
 	}
-	sendLine(t, w, base64.StdEncoding.EncodeToString([]byte("zulip")))
+	sendLine(t, w, base64.StdEncoding.EncodeToString([]byte("app")))
 	if l := readResp(t, r); !strings.HasPrefix(l, "334") {
 		t.Fatalf("password challenge = %q, want 334", l)
 	}
@@ -314,7 +305,7 @@ func TestAuthLoginTwoStep(t *testing.T) {
 }
 
 func TestAuthLoginWrongPass(t *testing.T) {
-	auth := testAuth{user: "zulip", pass: "secret"}
+	auth := testAuth{user: "app", pass: "secret"}
 	d := &testDeliver{code: 250}
 	addr := startServer(t, auth, d)
 	c, r, w := dial(t, addr)
@@ -330,7 +321,7 @@ func TestAuthLoginWrongPass(t *testing.T) {
 
 	sendLine(t, w, "AUTH LOGIN")
 	readResp(t, r) // 334 username
-	sendLine(t, w, base64.StdEncoding.EncodeToString([]byte("zulip")))
+	sendLine(t, w, base64.StdEncoding.EncodeToString([]byte("app")))
 	readResp(t, r) // 334 password
 	sendLine(t, w, base64.StdEncoding.EncodeToString([]byte("wrong")))
 	if l := readResp(t, r); !strings.HasPrefix(l, "535") {
@@ -339,7 +330,7 @@ func TestAuthLoginWrongPass(t *testing.T) {
 }
 
 func TestAuthLoginInvalidBase64(t *testing.T) {
-	auth := testAuth{user: "zulip", pass: "secret"}
+	auth := testAuth{user: "app", pass: "secret"}
 	d := &testDeliver{code: 250}
 	addr := startServer(t, auth, d)
 	c, r, w := dial(t, addr)
@@ -361,8 +352,18 @@ func TestAuthLoginInvalidBase64(t *testing.T) {
 	}
 }
 
+// parseBody runs a message with the given headers through parseMessage.
+func parseBody(headers map[string]string, body string) (plain, html string) {
+	raw := ""
+	for k, v := range headers {
+		raw += k + ": " + v + "\r\n"
+	}
+	m := parseMessage("a@example.com", []string{"b@example.com"}, []byte(raw+"\r\n"+body))
+	return m.Body, m.HTML
+}
+
 func TestParseMIMEBodyMultipartAlternative(t *testing.T) {
-	// A multipart/alternative email (the form Zitadel/Gmail send): plain text
+	// A multipart/alternative email (the form many apps send): plain text
 	// + HTML. The relay must extract the HTML part, not pass the raw MIME.
 	headers := map[string]string{
 		"Content-Type": `multipart/alternative; boundary="b0und4ry"`,
@@ -376,7 +377,7 @@ func TestParseMIMEBodyMultipartAlternative(t *testing.T) {
 		"\r\n" +
 		"<html><body><p>Hello <b>world</b></p></body></html>\r\n" +
 		"--b0und4ry--\r\n"
-	plain, html := parseMIMEBody(headers, body)
+	plain, html := parseBody(headers, body)
 	if !strings.Contains(plain, "Plain text body here") {
 		t.Fatalf("plain = %q, want the plain-text part", plain)
 	}
@@ -403,7 +404,7 @@ func TestParseMIMEBodyQuotedPrintable(t *testing.T) {
 		"\r\n" +
 		"<p>Hello=20world</p>\r\n" +
 		"--xyz--\r\n"
-	_, html := parseMIMEBody(headers, body)
+	_, html := parseBody(headers, body)
 	if !strings.Contains(html, "Hello world") {
 		t.Fatalf("html = %q, want decoded quoted-printable (Hello world)", html)
 	}
@@ -412,7 +413,7 @@ func TestParseMIMEBodyQuotedPrintable(t *testing.T) {
 func TestParseMIMEBodyPlainOnly(t *testing.T) {
 	// No Content-Type / no multipart: the body is plain text.
 	headers := map[string]string{"Content-Type": "text/plain; charset=utf-8"}
-	plain, html := parseMIMEBody(headers, "Just some text")
+	plain, html := parseBody(headers, "Just some text")
 	if plain != "Just some text" || html != "" {
 		t.Fatalf("plain=%q html=%q, want plain only", plain, html)
 	}
@@ -434,7 +435,7 @@ func TestParseMIMEBodyBase64(t *testing.T) {
 		"\r\n" +
 		enc + "\r\n" +
 		"--b--\r\n"
-	_, html := parseMIMEBody(headers, body)
+	_, html := parseBody(headers, body)
 	if !strings.Contains(html, "<p>Hello</p>") {
 		t.Fatalf("html = %q, want decoded base64 HTML", html)
 	}
@@ -443,7 +444,7 @@ func TestParseMIMEBodyBase64(t *testing.T) {
 func TestRelayDeliversHTML(t *testing.T) {
 	// End-to-end: a multipart/alternative email over SMTP reaches the
 	// deliverer with both the plain and HTML parts separated.
-	auth := testAuth{user: "zitadel", pass: "secret"}
+	auth := testAuth{user: "app", pass: "secret"}
 	d := &testDeliver{code: 250}
 	addr := startServer(t, auth, d)
 	c, r, w := dial(t, addr)
@@ -456,12 +457,12 @@ func TestRelayDeliversHTML(t *testing.T) {
 			break
 		}
 	}
-	creds := base64.StdEncoding.EncodeToString([]byte("\x00zitadel\x00secret"))
+	creds := base64.StdEncoding.EncodeToString([]byte("\x00app\x00secret"))
 	sendLine(t, w, "AUTH PLAIN "+creds)
 	_ = readResp(t, r)
-	sendLine(t, w, "MAIL FROM:<noreply@harmonicr.com>")
+	sendLine(t, w, "MAIL FROM:<noreply@example.com>")
 	_ = readResp(t, r)
-	sendLine(t, w, "RCPT TO:<someone@harmonicr.com>")
+	sendLine(t, w, "RCPT TO:<someone@example.com>")
 	_ = readResp(t, r)
 	sendLine(t, w, "DATA")
 	_ = readResp(t, r)
@@ -502,14 +503,14 @@ func TestParsePath(t *testing.T) {
 	cases := []struct {
 		in, want string
 	}{
-		{"FROM:<a@b.com>", "a@b.com"},
-		{"FROM:<a@b.com> SIZE=100", "a@b.com"},
-		{"<a@b.com>", "a@b.com"},
-		{"a@b.com", "a@b.com"},
-		{"TO:<x@y.com>", "x@y.com"},
+		{"FROM:<a@example.com>", "a@example.com"},
+		{"FROM:<a@example.com> SIZE=100", "a@example.com"},
+		{"<a@example.com>", "a@example.com"},
+		{"a@example.com", "a@example.com"},
+		{"TO:<x@example.com>", "x@example.com"},
 	}
 	for _, c := range cases {
-		if got := parsePath(c.in); got != c.want {
+		if got, _ := parsePath(c.in); got != c.want {
 			t.Fatalf("parsePath(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}

@@ -57,10 +57,10 @@ func newTestServer(t *testing.T, cfg *config.Config) (*Server, *stubSender, stri
 func TestHeaderInjectionRejected(t *testing.T) {
 	s, _, key := newTestServer(t, &config.Config{
 		Providers: []config.Provider{{Name: "smtp", Type: "smtp", Host: "x", Port: 25}},
-		Accounts:  map[string]config.Account{"billing@harmonicr.com": {From: "billing@harmonicr.com", Provider: "smtp"}},
-		Allowlist: []string{"billing@harmonicr.com"},
+		Accounts:  map[string]config.Account{"billing@example.com": {From: "billing@example.com", Provider: "smtp"}},
+		Allowlist: []string{"billing@example.com"},
 	})
-	body := `{"from":"billing@harmonicr.com","to":["x@y.com"],"subject":"hi\r\nBcc: evil@attacker.com\r\nX-Evil: yes","body":"test"}`
+	body := `{"from":"billing@example.com","to":["x@example.com"],"subject":"hi\r\nBcc: evil@example.net\r\nX-Evil: yes","body":"test"}`
 	req := httptest.NewRequest("POST", "/send", bytes.NewBufferString(body))
 	req.Header.Set("X-API-Key", key)
 	w := httptest.NewRecorder()
@@ -74,8 +74,8 @@ func TestHeaderInjectionRejected(t *testing.T) {
 // configured (C1 — fail-closed, never open).
 func TestAdminFailClosed(t *testing.T) {
 	s, _, _ := newTestServer(t, &config.Config{
-		Providers: []config.Provider{{Name: "smtp", Type: "smtp", Host: "x", Port: 25}},
-		Accounts:  map[string]config.Account{"a@x.com": {From: "a@x.com", Provider: "smtp"}},
+		Providers:  []config.Provider{{Name: "smtp", Type: "smtp", Host: "x", Port: 25}},
+		Accounts:   map[string]config.Account{"a@example.com": {From: "a@example.com", Provider: "smtp"}},
 		AdminToken: "", // empty — must fail closed
 	})
 	req := httptest.NewRequest("GET", "/admin/audit", nil)
@@ -89,10 +89,10 @@ func TestAdminFailClosed(t *testing.T) {
 // TestAdminWrongToken verifies a wrong token is rejected.
 func TestAdminWrongToken(t *testing.T) {
 	s, _, _ := newTestServer(t, &config.Config{
-		Providers:   []config.Provider{{Name: "smtp", Type: "smtp", Host: "x", Port: 25}},
-		Accounts:    map[string]config.Account{"a@x.com": {From: "a@x.com", Provider: "smtp"}},
-		AdminToken:  "real-secret",
-		Allowlist:   []string{"a@x.com"},
+		Providers:  []config.Provider{{Name: "smtp", Type: "smtp", Host: "x", Port: 25}},
+		Accounts:   map[string]config.Account{"a@example.com": {From: "a@example.com", Provider: "smtp"}},
+		AdminToken: "real-secret",
+		Allowlist:  []string{"a@example.com"},
 	})
 	req := httptest.NewRequest("GET", "/admin/audit", nil)
 	req.Header.Set("Authorization", "Bearer wrong")
@@ -108,17 +108,17 @@ func TestAdminWrongToken(t *testing.T) {
 func TestFromBinding(t *testing.T) {
 	cfg := &config.Config{
 		Providers: []config.Provider{{Name: "smtp", Type: "smtp", Host: "x", Port: 25}},
-		Accounts:  map[string]config.Account{"billing@harmonicr.com": {From: "billing@harmonicr.com", Provider: "smtp"}},
-		Allowlist: []string{"billing@harmonicr.com", "sales@harmonicr.com"},
+		Accounts:  map[string]config.Account{"billing@example.com": {From: "billing@example.com", Provider: "smtp"}},
+		Allowlist: []string{"billing@example.com", "sales@example.com"},
 	}
 	au := auth.New()
 	au.Add("billing", auth.HashHex("raw-key-billing"))
 	cfg.Clients = map[string]config.Client{
-		"billing": {Name: "billing", Key: auth.HashHex("raw-key-billing"), AllowedFrom: []string{"billing@harmonicr.com"}},
+		"billing": {Name: "billing", Key: auth.HashHex("raw-key-billing"), AllowedFrom: []string{"billing@example.com"}},
 	}
 	ad, _ := audit.Open(":memory:")
 	s := &Server{cfg: cfg, auth: au, audit: ad, limit: ratelimit.New(), rules: rules.New(cfg.Allowlist, cfg.Denylist), prov: map[string]provider.Sender{"smtp": &stubSender{}}}
-	body := `{"from":"sales@harmonicr.com","to":["x@y.com"],"subject":"hi","body":"test"}`
+	body := `{"from":"sales@example.com","to":["x@example.com"],"subject":"hi","body":"test"}`
 	req := httptest.NewRequest("POST", "/send", bytes.NewBufferString(body))
 	req.Header.Set("X-API-Key", "raw-key-billing")
 	w := httptest.NewRecorder()
@@ -133,7 +133,7 @@ func TestFromBinding(t *testing.T) {
 func TestAdminAddClientPersists(t *testing.T) {
 	cfg := &config.Config{
 		Providers:  []config.Provider{{Name: "smtp", Type: "smtp", Host: "x", Port: 25}},
-		Accounts:   map[string]config.Account{"a@x.com": {From: "a@x.com", Provider: "smtp"}},
+		Accounts:   map[string]config.Account{"a@example.com": {From: "a@example.com", Provider: "smtp"}},
 		AdminToken: "secret",
 	}
 	au := auth.New()
@@ -162,9 +162,9 @@ func TestAdminAddClientPersists(t *testing.T) {
 func TestConcurrentSendAndAdmin(t *testing.T) {
 	cfg := &config.Config{
 		Providers:  []config.Provider{{Name: "smtp", Type: "smtp", Host: "x", Port: 25}},
-		Accounts:   map[string]config.Account{"a@x.com": {From: "a@x.com", Provider: "smtp"}},
+		Accounts:   map[string]config.Account{"a@example.com": {From: "a@example.com", Provider: "smtp"}},
 		AdminToken: "secret",
-		Allowlist:  []string{"a@x.com"},
+		Allowlist:  []string{"a@example.com"},
 	}
 	au := auth.New()
 	au.Add("billing", auth.HashHex("raw-key-billing"))
@@ -176,7 +176,7 @@ func TestConcurrentSendAndAdmin(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		body := `{"from":"a@x.com","to":["y@z.com"],"subject":"hi","body":"test"}`
+		body := `{"from":"a@example.com","to":["y@example.com"],"subject":"hi","body":"test"}`
 		for {
 			select {
 			case <-stop:

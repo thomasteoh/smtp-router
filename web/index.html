@@ -4,11 +4,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>smtp-router admin</title>
+<title>{{.Brand.Name}} admin</title>
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
 <script>
 // Apply saved/manual theme before first paint to avoid a flash of the wrong theme.
 (function () {
@@ -20,31 +17,23 @@
 })();
 </script>
 <style>
-/* Light theme (default) */
+/* Light theme. The script above sets .light or .dark on <html>. */
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --bg: {{.Brand.Paper}};
-  --card-bg: #FFFFFF;
+  --card-bg: #ffffff;
   --text: {{.Brand.Ink}};
-  --muted: #5C5A66;
-  --border: #E3DDD2;
-  --hover: #F2EDE4;
-  --ok: #2E9E5B;
-  --ok-bg: #E9F6EC;
-  --err: #C0392B;
-  --err-bg: #FBE3E1;
+  --muted: #4b5563;
+  --border: #c7cdd5;
+  --hover: #e6e8eb;
+  --ok: #1f7a2e;
+  --ok-bg: #d9f2dd;
+  --err: #b3261e;
+  --err-bg: #fbe3e1;
   --accent: {{.Brand.Colour}};
-  --accent-deep: #1D5F53;
-  --accent-soft: #E3EFEC;
-  --serif: 'Source Serif 4', Georgia, serif;
-  --sans: 'Inter', system-ui, sans-serif;
-}
-/* Dark theme: auto via prefers-color-scheme (only when no manual choice), manual via .dark on <html> */
-@media (prefers-color-scheme: dark) {
-  :root:not(.dark):not(.light) { --bg: #16181d; --card-bg: #1e2126; --text: #e6e8eb; --muted: #9aa3b0; --border: #3a3f47; --hover: #2a2f36; --ok: #6fdc8a; --ok-bg: #1f3326; --err: #f08a82; --err-bg: #3a2321; }
+  --accent-deep: {{.Brand.Accent}};
 }
 html.dark { color-scheme: dark; --bg: #16181d; --card-bg: #1e2126; --text: #e6e8eb; --muted: #9aa3b0; --border: #3a3f47; --hover: #2a2f36; --ok: #6fdc8a; --ok-bg: #1f3326; --err: #f08a82; --err-bg: #3a2321; }
-html.light { color-scheme: light; --bg: #fafafa; --card-bg: #ffffff; --text: #1a2027; --muted: #4b5563; --border: #c7cdd5; --hover: #e6e8eb; --ok: #1f7a2e; --ok-bg: #d9f2dd; --err: #b3261e; --err-bg: #fbe3e1; }
 * { box-sizing: border-box; }
 body { font: 14px/1.5 system-ui, sans-serif; margin: 0; padding: 1.5rem; background: var(--bg); color: var(--text); }
 header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-bottom: 1.5rem; }
@@ -83,11 +72,11 @@ pre { background: var(--bg); color: var(--text); padding: 0.6rem; border-radius:
 <body>
 <header>
   <div style="display:flex;align-items:center;gap:0.6rem;">
-    {{if .Brand.LogoEnabled}}<img src="/logo.svg" alt="harmonicr" style="height:28px;width:28px;">{{end}}
+    {{if .Brand.LogoEnabled}}<img src="{{.Brand.LogoURL}}" alt="" style="height:28px;width:28px;">{{end}}
     <div>
-      <h1 style="font-family:var(--serif);">{{.Brand.Name}}</h1>
+      <h1>{{.Brand.Name}}</h1>
       {{if .Brand.Tagline}}<small>{{.Brand.Tagline}}</small>{{end}}
-      <small>signed in as <strong>{{.Email}}</strong> ({{.Name}})</small>
+      <small>signed in as <strong>{{.Email}}</strong> {{if .Name}}({{.Name}}){{end}}</small>
     </div>
   </div>
   <nav><a href="/">reload</a> <a href="/logout">logout</a> <button id="themeBtn" onclick="toggleTheme()" title="toggle light/dark">theme</button></nav>
@@ -109,7 +98,7 @@ pre { background: var(--bg); color: var(--text); padding: 0.6rem; border-radius:
     <h3>Add rule</h3>
     <div class="row">
       <label>action <select id="rAction"><option value="allow">allow</option><option value="deny">deny</option></select></label>
-      <label>rule <input id="rRule" placeholder="*@harmonicr.com"></label>
+      <label>rule <input id="rRule" placeholder="*@example.com"></label>
     </div>
     <button onclick="addRule()">Add rule</button>
   </section>
@@ -121,11 +110,12 @@ pre { background: var(--bg); color: var(--text); padding: 0.6rem; border-radius:
     <div class="row">
       <label>name <input id="pName" placeholder="smtp"></label>
       <label>type <select id="pType"><option value="smtp">smtp</option><option value="api">api</option></select></label>
-      <label>host <input id="pHost" placeholder="smtp.gmail.com"></label>
-      <label>port <input id="pPort" type="number" placeholder="465"></label>
+      <label>host <input id="pHost" placeholder="smtp.example.com"></label>
+      <label>port <input id="pPort" type="number" placeholder="587"></label>
     </div>
     <div class="row">
-      <label>auth <input id="pAuth" placeholder="user:pass or token"></label>
+      <label>smtp login <input id="pAuth" type="password" autocomplete="off" placeholder="user:password"></label>
+      <label>api token <input id="pToken" type="password" autocomplete="off" placeholder="bearer token"></label>
       <label>url <input id="pUrl" placeholder="https://api/..."></label>
       <label>tls <input id="pTls" type="checkbox"></label>
       <label>starttls <input id="pStartTls" type="checkbox"></label>
@@ -138,7 +128,7 @@ pre { background: var(--bg); color: var(--text); padding: 0.6rem; border-radius:
     <table id="acctTable"><thead><tr><th>from</th><th>provider</th><th>day</th><th>month</th><th></th></tr></thead><tbody></tbody></table>
     <h3>Add account</h3>
     <div class="row">
-      <label>from <input id="aFrom" placeholder="noreply@harmonicr.com"></label>
+      <label>from <input id="aFrom" placeholder="noreply@example.com"></label>
       <label>provider <input id="aProvider" placeholder="smtp"></label>
       <label>day limit <input id="aDay" type="number" placeholder="200"></label>
       <label>month limit <input id="aMonth" type="number" placeholder="2000"></label>
@@ -153,6 +143,7 @@ pre { background: var(--bg); color: var(--text); padding: 0.6rem; border-radius:
     <div class="row">
       <label>name <input id="cName" placeholder="my-app"></label>
       <label>note <input id="cNote" placeholder="optional"></label>
+      <label>allowed from <input id="cFrom" placeholder="a@example.com, b@example.com (empty = any)"></label>
     </div>
     <button onclick="addClient()">Add client</button>
     <pre id="clientOut" class="clip"></pre>
@@ -165,10 +156,6 @@ pre { background: var(--bg); color: var(--text); padding: 0.6rem; border-radius:
   </section>
 </main>
 <script>
-// Use the access token for the admin API: it lives longer than the ID token
-// (which expires ~1h) and carries the same role claim, so admin calls do not
-// 401 mid-session. The ID token is kept for display/reference only.
-const ID = {{.AccessToken}};
 // Theme: auto by system, or explicit via localStorage. A manual choice wins.
 function applyTheme(dark) {
   const html = document.documentElement;
@@ -194,16 +181,19 @@ function msg(txt, ok) {
   el.textContent = txt;
 }
 function cell(v) { const td = document.createElement('td'); td.textContent = v ?? ''; return td; }
+function actions(...buttons) { const td = document.createElement('td'); td.append(...buttons); return td; }
 function delBtn(path, name, cb) {
   const b = document.createElement('button'); b.className = 'danger'; b.textContent = 'remove';
-  b.onclick = async () => { try { await api(path, null, 'DELETE'); msg(name + ' removed', true); cb(); } catch (e) { msg(e.message, false); } };
+  b.onclick = async () => { if (!confirm('Remove ' + name + '?')) return; try { await api(path, null, 'DELETE'); msg(name + ' removed', true); cb(); } catch (e) { msg(e.message, false); } };
   return b;
 }
 async function api(path, body, method) {
-  const opts = { headers: { 'Authorization': 'Bearer ' + ID } };
+  // The session cookie authenticates these calls.
+  const opts = {};
   if (method) opts.method = method;
   if (body) { opts.method = 'POST'; opts.body = JSON.stringify(body); }
   const r = await fetch(path, opts);
+  if (r.status === 401) { location.href = '/login'; throw new Error('session expired'); }
   const t = await r.text();
   if (!r.ok) { throw new Error(r.status + ': ' + (t || 'error')); }
   try { return JSON.parse(t); } catch { return t; }
@@ -224,8 +214,8 @@ async function loadRules() {
   document.getElementById('denyCount').textContent = r.deny.length + ' deny';
   const tb = document.getElementById('rulesTable').querySelector('tbody');
   tb.innerHTML = '';
-  for (const rule of r.allow) { const tr = document.createElement('tr'); tr.append(cell('allow'), cell(rule), delBtn('/admin/rules?action=allow&rule=' + encodeURIComponent(rule), rule, loadRules)); tb.appendChild(tr); }
-  for (const rule of r.deny) { const tr = document.createElement('tr'); tr.append(cell('deny'), cell(rule), delBtn('/admin/rules?action=deny&rule=' + encodeURIComponent(rule), rule, loadRules)); tb.appendChild(tr); }
+  for (const rule of r.allow) { const tr = document.createElement('tr'); tr.append(cell('allow'), cell(rule), actions(delBtn('/admin/rules?action=allow&rule=' + encodeURIComponent(rule), rule, loadRules))); tb.appendChild(tr); }
+  for (const rule of r.deny) { const tr = document.createElement('tr'); tr.append(cell('deny'), cell(rule), actions(delBtn('/admin/rules?action=deny&rule=' + encodeURIComponent(rule), rule, loadRules))); tb.appendChild(tr); }
 }
 async function loadProviders() {
   const tb = document.getElementById('provTable').querySelector('tbody');
@@ -246,8 +236,7 @@ async function loadProviders() {
       test.disabled = false; test.textContent = 'test';
       loadProviders();
     };
-    tr.appendChild(test);
-    tr.appendChild(delBtn('/admin/providers/' + encodeURIComponent(p.name), p.name, loadProviders));
+    tr.appendChild(actions(test, delBtn('/admin/providers/' + encodeURIComponent(p.name), p.name, loadProviders)));
     tb.appendChild(tr);
   }
 }
@@ -257,8 +246,8 @@ async function loadAccounts() {
   const accts = await api('/admin/accounts');
   for (const a of accts) {
     const tr = document.createElement('tr');
-    tr.append(cell(a.from), cell(a.provider), cell(a.rate.day), cell(a.rate.month));
-    tr.appendChild(delBtn('/admin/accounts/' + encodeURIComponent(a.from), a.from, loadAccounts));
+    tr.append(cell(a.from), cell(a.allocation ? a.allocation.map(e => e.name + ' ×' + (e.weight > 0 ? e.weight : 1)).join(', ') : a.provider), cell(a.rate.day), cell(a.rate.month));
+    tr.appendChild(actions(delBtn('/admin/accounts/' + encodeURIComponent(a.from), a.from, loadAccounts)));
     tb.appendChild(tr);
   }
 }
@@ -269,7 +258,7 @@ async function loadClients() {
   for (const c of cs) {
     const tr = document.createElement('tr');
     tr.append(cell(c.name), cell(c.note), cell((c.allowed_from || []).join(', ')));
-    tr.appendChild(delBtn('/admin/clients/' + encodeURIComponent(c.name), c.name, loadClients));
+    tr.appendChild(actions(delBtn('/admin/clients/' + encodeURIComponent(c.name), c.name, loadClients)));
     tb.appendChild(tr);
   }
 }
@@ -280,20 +269,19 @@ async function loadAudit() {
     const rows = await api('/admin/audit?n=50');
     const tb = document.getElementById('auditTable').querySelector('tbody');
     tb.innerHTML = '';
-    for (const r of rows) { const tr = document.createElement('tr'); tr.append(cell(r.ts||r.TS||''), cell(r.client||''), cell(r.from||''), cell(r.status||''), cell(r.provider||''), cell(r.error||'')); tb.appendChild(tr); }
+    for (const r of rows) { const tr = document.createElement('tr'); tr.append(cell(r.ts||''), cell(r.client||''), cell(r.from||''), cell(r.status||''), cell(r.provider||''), cell(r.error||'')); tb.appendChild(tr); }
     out.textContent = 'ok';
   } catch (e) { out.textContent = e.message; }
 }
 async function loadAll() {
   const out = document.getElementById('statusOut');
   out.textContent = 'loading...';
-  try {
-    await Promise.allSettled([loadUsage(), loadRules(), loadProviders(), loadAccounts(), loadClients(), loadAudit()]);
-    out.textContent = 'ok';
-  } catch (e) { out.textContent = e.message; }
+  const results = await Promise.allSettled([loadUsage(), loadRules(), loadProviders(), loadAccounts(), loadClients(), loadAudit()]);
+  const failed = results.find(r => r.status === 'rejected');
+  out.textContent = failed ? failed.reason.message : 'ok';
 }
 async function addProvider() {
-  const b = { name: document.getElementById('pName').value.trim(), type: document.getElementById('pType').value, host: document.getElementById('pHost').value.trim(), port: +document.getElementById('pPort').value || 0, auth: document.getElementById('pAuth').value, url: document.getElementById('pUrl').value.trim(), tls: document.getElementById('pTls').checked, starttls: document.getElementById('pStartTls').checked };
+  const b = { name: document.getElementById('pName').value.trim(), type: document.getElementById('pType').value, host: document.getElementById('pHost').value.trim(), port: +document.getElementById('pPort').value || 0, auth: document.getElementById('pAuth').value, token: document.getElementById('pToken').value, url: document.getElementById('pUrl').value.trim(), tls: document.getElementById('pTls').checked, starttls: document.getElementById('pStartTls').checked };
   try { await api('/admin/providers', b); msg('provider added: ' + b.name, true); loadProviders(); } catch (e) { msg(e.message, false); }
 }
 async function addAccount() {
@@ -301,7 +289,7 @@ async function addAccount() {
   try { await api('/admin/accounts', b); msg('account added: ' + b.from, true); loadAccounts(); } catch (e) { msg(e.message, false); }
 }
 async function addClient() {
-  const b = { name: document.getElementById('cName').value.trim(), note: document.getElementById('cNote').value.trim() };
+  const b = { name: document.getElementById('cName').value.trim(), note: document.getElementById('cNote').value.trim(), allowed_from: document.getElementById('cFrom').value.split(',').map(s => s.trim()).filter(Boolean) };
   try { const r = await api('/admin/clients', b); document.getElementById('clientOut').textContent = 'client=' + r.client + ' key=' + r.key; msg('client added: ' + r.client, true); loadClients(); } catch (e) { msg(e.message, false); }
 }
 async function addRule() {

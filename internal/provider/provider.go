@@ -1,28 +1,30 @@
-// Package provider delivers a rendered MIME message to an upstream delivery
-// provider. Two provider types are supported: SMTP (smtp/smtps/starttls, with
-// auth) and a provider HTTP API (e.g. a REST endpoint that accepts the
-// message).
+// Package provider delivers a message to an upstream delivery provider. Two
+// provider types are supported: SMTP (plain, STARTTLS or implicit TLS, with
+// auth) and an HTTP API that accepts the message as JSON.
 package provider
 
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/tls"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/smtp"
 	"net/textproto"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/thomasteoh/smtp-router/internal/config"
 )
+
+// maxDelivery bounds one delivery when the caller's context has no deadline.
+const maxDelivery = 60 * time.Second
 
 // Sender is the interface a delivery provider implements.
 type Sender interface {
@@ -31,9 +33,12 @@ type Sender interface {
 	Deliver(ctx context.Context, msg Message) error
 }
 
-// Message is the fully-rendered message to deliver.
+// Message is the message to deliver.
 type Message struct {
-	From        string
+	From     string
+	FromName string // optional display name
+	// To is every envelope recipient. It is also the To header unless Headers
+	// carries one, which is how Bcc recipients stay hidden.
 	To          []string
 	Subject     string
 	Body        string
@@ -42,286 +47,191 @@ type Message struct {
 	Attachments []Attachment
 }
 
-// Header is an extra MIME header (e.g. Reply-To).
+// Header is an extra message header (e.g. Reply-To).
 type Header struct {
-	Name  string
-	Value string
+	Name  string `json:"name"`
+	Value string `json:"value"`
 }
 
 // Attachment is a MIME attachment. ContentB64 is the base64-encoded file
-// content; it is validated before use.
+// content. A ContentID marks it as inline (an image used by the HTML body).
 type Attachment struct {
-	Filename    string
-	ContentType string
-	ContentB64  string
+	Filename    string `json:"filename"`
+	ContentType string `json:"content_type"`
+	ContentB64  string `json:"content_b64"`
+	ContentID   string `json:"content_id,omitempty"`
 }
 
-// New builds a Sender for a provider config. It returns an error for an
-// unsupported provider type.
-func New(p config.Provider) (Sender, error) {
+// PermanentError marks a failure that retrying cannot fix, such as a rejected
+// recipient.
+type PermanentError struct{ Err error }
+
+func (e *PermanentError) Error() string { return e.Err.Error() }
+func (e *PermanentError) Unwrap() error { return e.Err }
+
+// IsPermanent reports whether err is (or wraps) a PermanentError.
+func IsPermanent(err error) bool {
+	var p *PermanentError
+	return errors.As(err, &p)
+}
+
+// New builds a Sender for a provider config. hostname is the name the router
+// gives in EHLO and Message-ID.
+func New(p config.Provider, hostname string) (Sender, error) {
+	if hostname == "" {
+		hostname = "localhost"
+	}
 	switch p.Type {
 	case "smtp":
-		return &smtpSender{p: p}, nil
+		return &smtpSender{p: p, hostname: hostname}, nil
 	case "api":
-		return &apiSender{p: p}, nil
+		return &apiSender{p: p, client: &http.Client{Timeout: 30 * time.Second}}, nil
 	default:
 		return nil, fmt.Errorf("unsupported provider type %q", p.Type)
 	}
 }
 
-// sanitizeHeader rejects a header value containing CR/LF, preventing MIME
-// header injection (e.g. smuggling a Bcc or Reply-To header via Subject).
-func sanitizeHeader(v string) error {
-	if strings.ContainsAny(v, "\r\n") {
-		return fmt.Errorf("header value contains CR/LF")
-	}
-	return nil
-}
-
-// randomBoundary returns a cryptographically-random multipart boundary.
-func randomBoundary() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
-}
-
-// validateAttachment checks an attachment's filename and content type for
-// CR/LF and verifies the content is valid base64.
-func validateAttachment(a Attachment) error {
-	if strings.ContainsAny(a.Filename, "\r\n") || strings.ContainsAny(a.ContentType, "\r\n") {
-		return fmt.Errorf("attachment filename/content-type contains CR/LF")
-	}
-	if strings.ContainsAny(a.Filename, "\"") {
-		return fmt.Errorf("attachment filename contains a quote")
-	}
-	if _, err := base64.StdEncoding.DecodeString(a.ContentB64); err != nil {
-		return fmt.Errorf("attachment content is not valid base64")
-	}
-	return nil
-}
-
 // smtpSender delivers over SMTP using net/smtp, with optional TLS or STARTTLS.
 type smtpSender struct {
-	p config.Provider
+	p        config.Provider
+	hostname string
+	tls      *tls.Config // overridden in tests
+}
+
+func (s *smtpSender) tlsConfig() *tls.Config {
+	if s.tls != nil {
+		return s.tls
+	}
+	return &tls.Config{ServerName: s.p.Host, MinVersion: tls.VersionTLS12}
 }
 
 func (s *smtpSender) Deliver(ctx context.Context, msg Message) error {
-	host := s.p.Host
+	data, err := render(msg, s.hostname)
+	if err != nil {
+		return &PermanentError{err}
+	}
 	port := s.p.Port
 	if port == 0 {
-		if s.p.TLS || s.p.StartTLS {
+		port = 587
+		if s.p.TLS {
 			port = 465
-		} else {
-			port = 587
 		}
 	}
-	addr := fmt.Sprintf("%s:%d", host, port)
+	addr := net.JoinHostPort(s.p.Host, strconv.Itoa(port))
 
-	// Reject CR/LF in any header value (defense-in-depth; the server also
-	// validates, but providers are also usable directly).
-	for _, v := range []string{msg.From, msg.Subject} {
-		if err := sanitizeHeader(v); err != nil {
-			return err
-		}
-	}
-	for _, t := range msg.To {
-		if err := sanitizeHeader(t); err != nil {
-			return err
-		}
-	}
-	for _, h := range msg.Headers {
-		if err := sanitizeHeader(h.Name); err != nil {
-			return err
-		}
-		if err := sanitizeHeader(h.Value); err != nil {
-			return err
-		}
-	}
-	for _, a := range msg.Attachments {
-		if err := validateAttachment(a); err != nil {
-			return err
-		}
-	}
-
-	// Build the MIME message body.
-	var body bytes.Buffer
-	contentType, err := buildMIME(&body, msg)
-	if err != nil {
-		return err
-	}
-
-	h := textproto.MIMEHeader{}
-	h.Set("From", msg.From)
-	h.Set("To", strings.Join(msg.To, ","))
-	h.Set("Subject", msg.Subject)
-	h.Set("Date", time.Now().UTC().Format(time.RFC1123Z))
-	for _, extra := range msg.Headers {
-		h.Set(extra.Name, extra.Value)
-	}
-	h.Set("Content-Type", contentType)
-	h.Set("MIME-Version", "1.0")
-
-	var buf bytes.Buffer
-	for k, v := range h {
-		for _, vv := range v {
-			buf.WriteString(k + ": " + vv + "\r\n")
-		}
-	}
-	buf.WriteString("\r\n")
-	buf.Write(body.Bytes())
-
-	// SMTP auth.
-	var auth smtp.Auth
-	if s.p.Auth != "" {
-		user, pass, _ := strings.Cut(s.p.Auth, ":")
-		auth = smtp.PlainAuth("", user, pass, host)
-	}
-
-	// Dial (context-aware). Implicit TLS uses a tls.Dialer; plain/STARTTLS
-	// dials TCP and upgrades after EHLO.
+	ctx, cancel := context.WithTimeout(ctx, maxDelivery)
+	defer cancel()
 	dialer := &net.Dialer{Timeout: 30 * time.Second}
 	var conn net.Conn
 	if s.p.TLS {
-		td := &tls.Dialer{NetDialer: dialer}
-		var err error
-		conn, err = td.DialContext(ctx, "tcp", addr)
-		if err != nil {
-			return fmt.Errorf("smtp tls dial: %w", err)
-		}
+		conn, err = (&tls.Dialer{NetDialer: dialer, Config: s.tlsConfig()}).DialContext(ctx, "tcp", addr)
 	} else {
-		var err error
 		conn, err = dialer.DialContext(ctx, "tcp", addr)
-		if err != nil {
-			return fmt.Errorf("smtp dial: %w", err)
-		}
 	}
-	c, err := smtp.NewClient(conn, host)
+	if err != nil {
+		return fmt.Errorf("smtp dial: %w", err)
+	}
+	// net/smtp has no context support, so the deadline goes on the connection.
+	// Without it a stalled upstream would hold a worker forever.
+	if d, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(d)
+	}
+	c, err := smtp.NewClient(conn, s.p.Host)
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("smtp client: %w", err)
 	}
 	defer c.Close()
-	if err := c.Hello(host); err != nil {
+	if err := c.Hello(s.hostname); err != nil {
 		return fmt.Errorf("smtp hello: %w", err)
 	}
-	if s.p.StartTLS {
-		if err := c.StartTLS(&tls.Config{ServerName: host}); err != nil {
+	if s.p.StartTLS && !s.p.TLS {
+		if err := c.StartTLS(s.tlsConfig()); err != nil {
 			return fmt.Errorf("smtp starttls: %w", err)
 		}
 	}
-	if auth != nil {
-		if err := c.Auth(auth); err != nil {
+	if s.p.Auth != "" {
+		user, pass, _ := strings.Cut(s.p.Auth, ":")
+		if err := c.Auth(smtp.PlainAuth("", user, pass, s.p.Host)); err != nil {
 			return fmt.Errorf("smtp auth: %w", err)
 		}
 	}
-	if err := c.Mail(msg.From); err != nil {
-		return fmt.Errorf("smtp from: %w", err)
+	if err := c.Mail(envelope(msg.From)); err != nil {
+		return smtpErr("from", err)
 	}
 	for _, to := range msg.To {
-		if err := c.Rcpt(to); err != nil {
-			return fmt.Errorf("smtp rcpt: %w", err)
+		if err := c.Rcpt(envelope(to)); err != nil {
+			return smtpErr("rcpt", err)
 		}
 	}
 	dw, err := c.Data()
 	if err != nil {
-		return fmt.Errorf("smtp data: %w", err)
+		return smtpErr("data", err)
 	}
-	if _, err := dw.Write(buf.Bytes()); err != nil {
+	if _, err := dw.Write(data); err != nil {
 		_ = dw.Close()
 		return fmt.Errorf("smtp write: %w", err)
 	}
 	if err := dw.Close(); err != nil {
-		return fmt.Errorf("smtp close: %w", err)
+		return smtpErr("close", err)
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
+	// The upstream has accepted the message, so nothing after this point may
+	// report failure: the caller would retry and send it twice.
+	_ = c.Quit()
 	return nil
 }
 
-// buildMIME writes the message body to buf and returns the Content-Type. It
-// builds a multipart/mixed (with nested alternative) when attachments exist,
-// multipart/alternative when HTML is present, else a plain text body.
-func buildMIME(buf *bytes.Buffer, msg Message) (string, error) {
-	switch {
-	case len(msg.Attachments) > 0:
-		b := randomBoundary()
-		ct := `multipart/mixed; boundary="` + b + `"`
-		buf.WriteString("--" + b + "\r\n")
-		if msg.HTML != "" {
-			ab := randomBoundary()
-			buf.WriteString("Content-Type: multipart/alternative; boundary=\"" + ab + "\"\r\n\r\n")
-			buf.WriteString("--" + ab + "\r\n")
-			buf.WriteString("Content-Type: text/plain; charset=utf-8\r\n\r\n")
-			buf.WriteString(msg.Body + "\r\n")
-			buf.WriteString("--" + ab + "\r\n")
-			buf.WriteString("Content-Type: text/html; charset=utf-8\r\n\r\n")
-			buf.WriteString(msg.HTML + "\r\n")
-			buf.WriteString("--" + ab + "--\r\n")
-		} else {
-			buf.WriteString("Content-Type: text/plain; charset=utf-8\r\n\r\n")
-			buf.WriteString(msg.Body + "\r\n")
-		}
-		for _, a := range msg.Attachments {
-			buf.WriteString("--" + b + "\r\n")
-			buf.WriteString("Content-Type: " + a.ContentType + "\r\n")
-			buf.WriteString("Content-Disposition: attachment; filename=\"" + a.Filename + "\"\r\n")
-			buf.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
-			buf.WriteString(a.ContentB64 + "\r\n")
-		}
-		buf.WriteString("--" + b + "--\r\n")
-		return ct, nil
-	case msg.HTML != "":
-		b := randomBoundary()
-		ct := `multipart/alternative; boundary="` + b + `"`
-		buf.WriteString("--" + b + "\r\n")
-		buf.WriteString("Content-Type: text/plain; charset=utf-8\r\n\r\n")
-		buf.WriteString(msg.Body + "\r\n")
-		buf.WriteString("--" + b + "\r\n")
-		buf.WriteString("Content-Type: text/html; charset=utf-8\r\n\r\n")
-		buf.WriteString(msg.HTML + "\r\n")
-		buf.WriteString("--" + b + "--\r\n")
-		return ct, nil
-	default:
-		buf.WriteString(msg.Body)
-		return "text/plain; charset=utf-8", nil
+// smtpErr wraps an error from the mail transaction. A 5xx reply is permanent.
+func smtpErr(stage string, err error) error {
+	wrapped := fmt.Errorf("smtp %s: %w", stage, err)
+	var te *textproto.Error
+	if errors.As(err, &te) && te.Code >= 500 {
+		return &PermanentError{wrapped}
 	}
+	return wrapped
+}
+
+// envelope reduces "Name <a@b>" to "a@b" for the SMTP envelope.
+func envelope(addr string) string {
+	if a, err := mail.ParseAddress(addr); err == nil {
+		return a.Address
+	}
+	return addr
 }
 
 // apiSender delivers over a provider HTTP API.
 type apiSender struct {
-	p config.Provider
+	p      config.Provider
+	client *http.Client
+}
+
+// apiPayload is the JSON body posted to an API provider.
+type apiPayload struct {
+	From        string       `json:"from"`
+	FromName    string       `json:"from_name,omitempty"`
+	To          []string     `json:"to"`
+	Subject     string       `json:"subject"`
+	Body        string       `json:"body"`
+	HTML        string       `json:"html"`
+	Headers     []Header     `json:"headers,omitempty"`
+	Attachments []Attachment `json:"attachments,omitempty"`
 }
 
 func (s *apiSender) Deliver(ctx context.Context, msg Message) error {
 	if s.p.URL == "" {
 		return fmt.Errorf("api provider %q has no url", s.p.Name)
 	}
+	if err := validate(msg); err != nil {
+		return &PermanentError{err}
+	}
 	method := s.p.Method
 	if method == "" {
 		method = http.MethodPost
 	}
-	payload := map[string]any{
-		"from":    msg.From,
-		"to":      msg.To,
-		"subject": msg.Subject,
-		"body":    msg.Body,
-		"html":    msg.HTML,
+	b, err := json.Marshal(apiPayload(msg))
+	if err != nil {
+		return fmt.Errorf("api encode: %w", err)
 	}
-	if len(msg.Attachments) > 0 {
-		atts := make([]map[string]any, 0, len(msg.Attachments))
-		for _, a := range msg.Attachments {
-			atts = append(atts, map[string]any{
-				"filename":     a.Filename,
-				"content_type": a.ContentType,
-				"content_b64":  a.ContentB64,
-			})
-		}
-		payload["attachments"] = atts
-	}
-	b, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, method, s.p.URL, bytes.NewReader(b))
 	if err != nil {
 		return fmt.Errorf("api request: %w", err)
@@ -330,17 +240,21 @@ func (s *apiSender) Deliver(ctx context.Context, msg Message) error {
 	if s.p.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.p.Token)
 	}
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("api send: %w", err)
 	}
 	defer resp.Body.Close()
-	// Cap the response body read to avoid unbounded memory use.
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("api provider status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	if resp.StatusCode < 300 {
+		return nil
 	}
-	return nil
+	// The reply ends up in the audit log and in the caller's error, so keep
+	// only the start of it.
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	err = fmt.Errorf("api provider status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	switch resp.StatusCode {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return &PermanentError{err}
+	}
+	return err
 }

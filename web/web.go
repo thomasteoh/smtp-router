@@ -1,24 +1,17 @@
-// Package web hosts the smtp-router admin web UI assets. The portal package
-// imports this package so the single-page admin console can be embedded into
-// the binary and served by the router alongside the OIDC login flow.
+// Package web embeds the admin console so the router ships as one binary.
 package web
 
-import (
-	"embed"
-	"io/fs"
-)
+import "embed"
 
 //go:embed index.html logo.svg favicon.png
 var assets embed.FS
 
-// FS returns the embedded admin UI file system.
-func FS() fs.FS {
-	return assets
-}
-
-// IndexHTML returns the rendered admin console page. It is a template
-// ({{define "index"}}) executed by the portal with the signed-in admin's data.
-func IndexHTML() []byte {
-	b, _ := assets.ReadFile("index.html")
+// Asset returns an embedded file, or nil when it does not exist.
+func Asset(name string) []byte {
+	b, _ := assets.ReadFile(name)
 	return b
 }
+
+// IndexHTML returns the console page, a template ({{define "index"}}) that the
+// portal executes with the signed-in admin's details.
+func IndexHTML() []byte { return Asset("index.html") }

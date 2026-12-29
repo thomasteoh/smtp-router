@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thomasteoh/smtp-router/internal/auth"
 	"github.com/thomasteoh/smtp-router/internal/audit"
+	"github.com/thomasteoh/smtp-router/internal/auth"
 	"github.com/thomasteoh/smtp-router/internal/config"
 	"github.com/thomasteoh/smtp-router/internal/oidc"
 	"github.com/thomasteoh/smtp-router/internal/portal"
@@ -23,67 +23,8 @@ import (
 	"github.com/thomasteoh/smtp-router/internal/webhook"
 )
 
-// startFakeSMTP runs a minimal SMTP responder on 127.0.0.1:2525 that accepts
-// a single message. It returns a cleanup func.
-func startFakeSMTP(t *testing.T) func() {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:2525")
-	if err != nil {
-		t.Fatalf("fake smtp listen: %v", err)
-	}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				r := bufio.NewReader(c)
-				// 220 greeting
-				c.Write([]byte("220 fake ESMTP\r\n"))
-				for {
-					line, err := r.ReadString('\n')
-					if err != nil {
-						return
-					}
-					line = strings.TrimRight(line, "\r\n")
-					switch {
-					case strings.HasPrefix(line, "EHLO"):
-						c.Write([]byte("250-fake\r\n250 OK\r\n"))
-					case strings.HasPrefix(line, "HELO"):
-						c.Write([]byte("250 OK\r\n"))
-					case strings.HasPrefix(line, "AUTH"):
-						c.Write([]byte("235 ok\r\n"))
-					case strings.HasPrefix(line, "MAIL"):
-						c.Write([]byte("250 ok\r\n"))
-					case strings.HasPrefix(line, "RCPT"):
-						c.Write([]byte("250 ok\r\n"))
-					case strings.HasPrefix(line, "DATA"):
-						c.Write([]byte("354 go ahead\r\n"))
-						// read until "."
-						for {
-							d, err := r.ReadString('\n')
-							if err != nil {
-								return
-							}
-							if strings.TrimRight(d, "\r\n") == "." {
-								break
-							}
-						}
-						c.Write([]byte("250 ok queued\r\n"))
-					case strings.HasPrefix(line, "QUIT"):
-						c.Write([]byte("221 bye\r\n"))
-						return
-					default:
-						c.Write([]byte("250 ok\r\n"))
-					}
-				}
-			}(c)
-		}
-	}()
-	return func() { ln.Close() }
-}
+// startFakeSMTP runs a minimal SMTP responder on 127.0.0.1:2525.
+func startFakeSMTP(t *testing.T) func() { return startFakeSMTPOn(t, 2525) }
 
 // startFakeSMTPOn runs a minimal SMTP responder on the given port (for tests
 // with multiple providers). Returns a cleanup func.
@@ -153,13 +94,14 @@ func TestSendDelivered(t *testing.T) {
 			{Name: "smtp", Type: "smtp", Host: "127.0.0.1", Port: 2525},
 		},
 		Accounts: map[string]config.Account{
-			"alerts@harmonicr.com": {From: "alerts@harmonicr.com", Provider: "smtp", Rate: config.Rate{Day: 10, Month: 100}},
+			"alerts@example.com": {From: "alerts@example.com", Provider: "smtp", Rate: config.Rate{Day: 10, Month: 100}},
 		},
-		Allowlist:  []string{"*@harmonicr.com"},
+		Allowlist:   []string{"*@example.com"},
 		DefaultRate: config.Rate{Day: 200, Month: 2000},
 	}
 	au := auth.New()
 	key, _ := au.Generate("client-1")
+	cfg.Clients = map[string]config.Client{"client-1": {Name: "client-1"}}
 	ad, _ := audit.Open(":memory:")
 	defer ad.Close()
 	lim := ratelimit.New()
@@ -171,7 +113,7 @@ func TestSendDelivered(t *testing.T) {
 		t.Fatalf("new: %v", err)
 	}
 
-	body := SendRequest{From: "alerts@harmonicr.com", To: []string{"x@example.com"}, Subject: "hi", Body: "hello"}
+	body := SendRequest{From: "alerts@example.com", To: []string{"x@example.com"}, Subject: "hi", Body: "hello"}
 	b, _ := json.Marshal(body)
 	req := httptest.NewRequest("POST", "/send", bytes.NewReader(b))
 	req.Header.Set("X-API-Key", key)
@@ -201,20 +143,21 @@ func TestSendRateLimited(t *testing.T) {
 			{Name: "smtp", Type: "smtp", Host: "127.0.0.1", Port: 2525},
 		},
 		Accounts: map[string]config.Account{
-			"alerts@harmonicr.com": {From: "alerts@harmonicr.com", Provider: "smtp", Rate: config.Rate{Day: 1, Month: 100}},
+			"alerts@example.com": {From: "alerts@example.com", Provider: "smtp", Rate: config.Rate{Day: 1, Month: 100}},
 		},
-		Allowlist:  []string{"*@harmonicr.com"},
+		Allowlist:   []string{"*@example.com"},
 		DefaultRate: config.Rate{Day: 200, Month: 2000},
 	}
 	au := auth.New()
 	key, _ := au.Generate("client-1")
+	cfg.Clients = map[string]config.Client{"client-1": {Name: "client-1"}}
 	ad, _ := audit.Open(":memory:")
 	defer ad.Close()
 	lim := ratelimit.New()
 	rl := rules.New(cfg.Allowlist, cfg.Denylist)
 	s, _ := New(cfg, au, ad, lim, rl, webhook.New(nil), &oidc.Verifier{})
 
-	body := SendRequest{From: "alerts@harmonicr.com", To: []string{"x@example.com"}, Subject: "hi", Body: "hello"}
+	body := SendRequest{From: "alerts@example.com", To: []string{"x@example.com"}, Subject: "hi", Body: "hello"}
 	b, _ := json.Marshal(body)
 
 	// First send passes.
@@ -247,20 +190,21 @@ func TestSendAllocationRoundRobin(t *testing.T) {
 			{Name: "smtp-b", Type: "smtp", Host: "127.0.0.1", Port: 2526},
 		},
 		Accounts: map[string]config.Account{
-			"alerts@harmonicr.com": {From: "alerts@harmonicr.com", Provider: "smtp-a",
+			"alerts@example.com": {From: "alerts@example.com", Provider: "smtp-a",
 				Allocation: []config.AllocEntry{{Name: "smtp-a", Weight: 1}, {Name: "smtp-b", Weight: 1}}},
 		},
-		Allowlist: []string{"*@harmonicr.com"},
+		Allowlist: []string{"*@example.com"},
 	}
 	au := auth.New()
 	key, _ := au.Generate("client-1")
+	cfg.Clients = map[string]config.Client{"client-1": {Name: "client-1"}}
 	ad, _ := audit.Open(":memory:")
 	defer ad.Close()
 	lim := ratelimit.New()
 	rl := rules.New(cfg.Allowlist, cfg.Denylist)
 	s, _ := New(cfg, au, ad, lim, rl, webhook.New(nil), &oidc.Verifier{})
 
-	body := SendRequest{From: "alerts@harmonicr.com", To: []string{"x@example.com"}, Subject: "hi", Body: "hello"}
+	body := SendRequest{From: "alerts@example.com", To: []string{"x@example.com"}, Subject: "hi", Body: "hello"}
 	b, _ := json.Marshal(body)
 
 	// Two sends must alternate across the two providers (round-robin).
@@ -300,13 +244,14 @@ func TestSendAllocationPerRequestOverride(t *testing.T) {
 			{Name: "smtp-b", Type: "smtp", Host: "127.0.0.1", Port: 2526},
 		},
 		Accounts: map[string]config.Account{
-			"alerts@harmonicr.com": {From: "alerts@harmonicr.com", Provider: "smtp-a",
+			"alerts@example.com": {From: "alerts@example.com", Provider: "smtp-a",
 				Allocation: []config.AllocEntry{{Name: "smtp-a", Weight: 1}, {Name: "smtp-b", Weight: 1}}},
 		},
-		Allowlist: []string{"*@harmonicr.com"},
+		Allowlist: []string{"*@example.com"},
 	}
 	au := auth.New()
 	key, _ := au.Generate("client-1")
+	cfg.Clients = map[string]config.Client{"client-1": {Name: "client-1"}}
 	ad, _ := audit.Open(":memory:")
 	defer ad.Close()
 	lim := ratelimit.New()
@@ -314,7 +259,7 @@ func TestSendAllocationPerRequestOverride(t *testing.T) {
 	s, _ := New(cfg, au, ad, lim, rl, webhook.New(nil), &oidc.Verifier{})
 
 	// Explicit provider override wins over allocation.
-	body := SendRequest{From: "alerts@harmonicr.com", To: []string{"x@example.com"}, Provider: "smtp-b"}
+	body := SendRequest{From: "alerts@example.com", To: []string{"x@example.com"}, Provider: "smtp-b"}
 	b, _ := json.Marshal(body)
 	req := httptest.NewRequest("POST", "/send", bytes.NewReader(b))
 	req.Header.Set("X-API-Key", key)
@@ -333,19 +278,20 @@ func TestSendAllocationPerRequestOverride(t *testing.T) {
 func TestSendDenied(t *testing.T) {
 	cfg := &config.Config{
 		Providers: []config.Provider{{Name: "smtp", Type: "smtp", Host: "127.0.0.1", Port: 2525}},
-		Accounts:  map[string]config.Account{"alerts@harmonicr.com": {From: "alerts@harmonicr.com", Provider: "smtp"}},
-		Allowlist:  []string{"*@harmonicr.com"},
-		Denylist:   []string{"spam@harmonicr.com"},
+		Accounts:  map[string]config.Account{"alerts@example.com": {From: "alerts@example.com", Provider: "smtp"}},
+		Allowlist: []string{"*@example.com"},
+		Denylist:  []string{"spam@example.com"},
 	}
 	au := auth.New()
 	key, _ := au.Generate("client-1")
+	cfg.Clients = map[string]config.Client{"client-1": {Name: "client-1"}}
 	ad, _ := audit.Open(":memory:")
 	defer ad.Close()
 	lim := ratelimit.New()
 	rl := rules.New(cfg.Allowlist, cfg.Denylist)
 	s, _ := New(cfg, au, ad, lim, rl, webhook.New(nil), &oidc.Verifier{})
 
-	body := SendRequest{From: "spam@harmonicr.com", To: []string{"x@example.com"}}
+	body := SendRequest{From: "spam@example.com", To: []string{"x@example.com"}}
 	b, _ := json.Marshal(body)
 	req := httptest.NewRequest("POST", "/send", bytes.NewReader(b))
 	req.Header.Set("X-API-Key", key)
@@ -357,7 +303,7 @@ func TestSendDenied(t *testing.T) {
 }
 
 func TestPortalRouteRegistered(t *testing.T) {
-	cfg := &config.Config{Allowlist: []string{"*@harmonicr.com"}}
+	cfg := &config.Config{Allowlist: []string{"*@example.com"}}
 	au := auth.New()
 	ad, _ := audit.Open(":memory:")
 	defer ad.Close()
@@ -367,12 +313,10 @@ func TestPortalRouteRegistered(t *testing.T) {
 	s, _ := New(cfg, au, ad, lim, rl, webhook.New(nil), ov)
 	// Attach a portal (OIDC login flow) and verify the route is reachable.
 	s.SetPortal(portal.New(portal.Config{
-		Issuer:       "https://auth.harmonicr.com",
 		ClientID:     "client",
 		ClientSecret: "secret",
 		Scopes:       []string{"openid", "profile", "email"},
-		AdminRole:    "admin",
-		RedirectURL:  "https://smtp.harmonicr.com/callback",
+		RedirectURL:  "https://mail.example.com/callback",
 	}, &oidc.Verifier{}))
 
 	rec := httptest.NewRecorder()
@@ -392,8 +336,8 @@ func TestAdminProviderTestAndStatus(t *testing.T) {
 	cfg := &config.Config{
 		AdminToken: "tok",
 		Providers:  []config.Provider{{Name: "smtp", Type: "smtp", Host: "127.0.0.1", Port: 2525}},
-		Accounts:   map[string]config.Account{"a@h.com": {From: "a@h.com", Provider: "smtp"}},
-		Allowlist:  []string{"*@h.com"},
+		Accounts:   map[string]config.Account{"a@example.com": {From: "a@example.com", Provider: "smtp"}},
+		Allowlist:  []string{"*@example.com"},
 	}
 	au := auth.New()
 	ad, _ := audit.Open(":memory:")
@@ -445,9 +389,9 @@ func TestAdminListAndDelete(t *testing.T) {
 	cfg := &config.Config{
 		AdminToken: "tok",
 		Providers:  []config.Provider{{Name: "smtp", Type: "smtp", Host: "h"}},
-		Accounts:   map[string]config.Account{"a@h.com": {From: "a@h.com", Provider: "smtp"}},
+		Accounts:   map[string]config.Account{"a@example.com": {From: "a@example.com", Provider: "smtp"}},
 		Clients:    map[string]config.Client{"c1": {Name: "c1", Note: "n"}},
-		Allowlist:  []string{"*@h.com"},
+		Allowlist:  []string{"*@example.com"},
 	}
 	au := auth.New()
 	ad, _ := audit.Open(":memory:")
@@ -467,6 +411,24 @@ func TestAdminListAndDelete(t *testing.T) {
 		t.Fatalf("list providers status = %d", rec.Code)
 	}
 
+	// List accounts
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "/admin/accounts", nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "a@example.com") {
+		t.Fatalf("list accounts: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Delete account (from in path)
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("DELETE", "/admin/accounts/a@example.com", nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("delete account status = %d", rec.Code)
+	}
+
 	// Delete provider
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest("DELETE", "/admin/providers/smtp", nil)
@@ -484,30 +446,12 @@ func TestAdminListAndDelete(t *testing.T) {
 		t.Fatalf("provider still listed: %s", rec.Body.String())
 	}
 
-	// List accounts
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest("GET", "/admin/accounts", nil)
-	req.Header.Set("Authorization", "Bearer tok")
-	h.ServeHTTP(rec, req)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "a@h.com") {
-		t.Fatalf("list accounts: %d %s", rec.Code, rec.Body.String())
-	}
-
-	// Delete account (from in path)
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest("DELETE", "/admin/accounts/a@h.com", nil)
-	req.Header.Set("Authorization", "Bearer tok")
-	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("delete account status = %d", rec.Code)
-	}
-
 	// List rules
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest("GET", "/admin/rules", nil)
 	req.Header.Set("Authorization", "Bearer tok")
 	h.ServeHTTP(rec, req)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "*@h.com") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "*@example.com") {
 		t.Fatalf("list rules: %d %s", rec.Code, rec.Body.String())
 	}
 
@@ -552,7 +496,7 @@ func TestAdminListRulesEmpty(t *testing.T) {
 }
 
 func TestSendUnauthorized(t *testing.T) {
-	cfg := &config.Config{Allowlist: []string{"*@harmonicr.com"}}
+	cfg := &config.Config{Allowlist: []string{"*@example.com"}}
 	au := auth.New()
 	ad, _ := audit.Open(":memory:")
 	defer ad.Close()
@@ -560,7 +504,7 @@ func TestSendUnauthorized(t *testing.T) {
 	rl := rules.New(cfg.Allowlist, cfg.Denylist)
 	s, _ := New(cfg, au, ad, lim, rl, webhook.New(nil), &oidc.Verifier{})
 
-	body := SendRequest{From: "alerts@harmonicr.com", To: []string{"x@example.com"}}
+	body := SendRequest{From: "alerts@example.com", To: []string{"x@example.com"}}
 	b, _ := json.Marshal(body)
 	req := httptest.NewRequest("POST", "/send", bytes.NewReader(b))
 	req.Header.Set("X-API-Key", "wrong")
@@ -574,11 +518,12 @@ func TestSendUnauthorized(t *testing.T) {
 func TestSendQueuedAsync(t *testing.T) {
 	cfg := &config.Config{
 		Providers: []config.Provider{{Name: "smtp", Type: "smtp", Host: "127.0.0.1", Port: 2525}},
-		Accounts:  map[string]config.Account{"alerts@harmonicr.com": {From: "alerts@harmonicr.com", Provider: "smtp"}},
-		Allowlist: []string{"*@harmonicr.com"},
+		Accounts:  map[string]config.Account{"alerts@example.com": {From: "alerts@example.com", Provider: "smtp"}},
+		Allowlist: []string{"*@example.com"},
 	}
 	au := auth.New()
 	key, _ := au.Generate("client-1")
+	cfg.Clients = map[string]config.Client{"client-1": {Name: "client-1"}}
 	ad, _ := audit.Open(":memory:")
 	defer ad.Close()
 	lim := ratelimit.New()
@@ -592,7 +537,7 @@ func TestSendQueuedAsync(t *testing.T) {
 		func(ctx context.Context, j queue.Job) (string, error) { return "smtp", nil })
 	s.SetQueue(pool)
 
-	body := SendRequest{From: "alerts@harmonicr.com", To: []string{"x@example.com"}, Subject: "hi", Body: "hello"}
+	body := SendRequest{From: "alerts@example.com", To: []string{"x@example.com"}, Subject: "hi", Body: "hello"}
 	b, _ := json.Marshal(body)
 	req := httptest.NewRequest("POST", "/send", bytes.NewReader(b))
 	req.Header.Set("X-API-Key", key)
@@ -616,8 +561,8 @@ func TestSendQueuedAsync(t *testing.T) {
 func TestAdminQueueStatsAndCancel(t *testing.T) {
 	cfg := &config.Config{
 		Providers:  []config.Provider{{Name: "smtp", Type: "smtp", Host: "127.0.0.1", Port: 2525}},
-		Accounts:   map[string]config.Account{"alerts@harmonicr.com": {From: "alerts@harmonicr.com", Provider: "smtp"}},
-		Allowlist:  []string{"*@harmonicr.com"},
+		Accounts:   map[string]config.Account{"alerts@example.com": {From: "alerts@example.com", Provider: "smtp"}},
+		Allowlist:  []string{"*@example.com"},
 		AdminToken: "admin-token",
 	}
 	au := auth.New()
@@ -634,7 +579,7 @@ func TestAdminQueueStatsAndCancel(t *testing.T) {
 	s.SetQueue(pool)
 
 	// Enqueue a job directly.
-	id, _ := qstore.Enqueue(queue.Job{Client: "client-1", From: "alerts@harmonicr.com", To: []string{"x@example.com"}})
+	id, _ := qstore.Enqueue(queue.Job{Client: "client-1", From: "alerts@example.com", To: []string{"x@example.com"}})
 
 	// GET /admin/queue with token.
 	req := httptest.NewRequest("GET", "/admin/queue", nil)
@@ -663,19 +608,19 @@ func TestAdminQueueStatsAndCancel(t *testing.T) {
 func TestAdminDeleteRuleQueryParam(t *testing.T) {
 	cfg := &config.Config{
 		Providers:  []config.Provider{{Name: "smtp", Type: "smtp", Host: "x", Port: 25}},
-		Accounts:   map[string]config.Account{"a@x.com": {From: "a@x.com", Provider: "smtp"}},
+		Accounts:   map[string]config.Account{"a@example.com": {From: "a@example.com", Provider: "smtp"}},
 		AdminToken: "secret",
-		Allowlist:  []string{"a@x.com", "b@x.com"},
+		Allowlist:  []string{"a@example.com", "b@example.com"},
 	}
 	s, _, _ := newTestServer(t, cfg)
-	req := httptest.NewRequest("DELETE", "/admin/rules?action=allow&rule=a%40x.com", nil)
+	req := httptest.NewRequest("DELETE", "/admin/rules?action=allow&rule=a%40example.com", nil)
 	req.Header.Set("Authorization", "Bearer admin-secret")
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
 	if rec.Code != 200 {
 		t.Fatalf("DELETE /admin/rules?action=... status = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
-	if len(s.cfg.Allowlist) != 1 || s.cfg.Allowlist[0] != "b@x.com" {
-		t.Fatalf("allowlist after delete = %v, want [b@x.com]", s.cfg.Allowlist)
+	if len(s.cfg.Allowlist) != 1 || s.cfg.Allowlist[0] != "b@example.com" {
+		t.Fatalf("allowlist after delete = %v, want [b@example.com]", s.cfg.Allowlist)
 	}
 }

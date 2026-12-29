@@ -4,17 +4,17 @@ import "testing"
 
 func TestValidateUserPass(t *testing.T) {
 	a := New()
-	key, err := a.Generate("zulip")
+	key, err := a.Generate("app")
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
 
 	// Correct pair.
-	if got := a.ValidateUserPass("zulip", key); got != "zulip" {
-		t.Fatalf("expected zulip, got %q", got)
+	if got := a.ValidateUserPass("app", key); got != "app" {
+		t.Fatalf("expected app, got %q", got)
 	}
 	// Wrong password.
-	if got := a.ValidateUserPass("zulip", "wrong"); got != "" {
+	if got := a.ValidateUserPass("app", "wrong"); got != "" {
 		t.Fatalf("expected empty, got %q", got)
 	}
 	// Wrong username.

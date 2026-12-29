@@ -1,53 +1,31 @@
-# harmonicr smtp-router — rootless Podman compose for the solo VM.
-# Runs under the deploy user, joined to the shared 'zitadel' bridge network so
-# downstream apps (Zulip/Zitadel/Vaultwarden/Wiki.js) can reach the SMTP relay
-# by container name. Caddy fronts smtp.harmonicr.com (HTTP + the public SMTP
-# port). The router reaches auth.harmonicr.com (OIDC) via caddy-tls on the
-# same network through extra_hosts.
+# Example deployment. See "Run it in a container" in README.md.
 services:
   smtp-router:
     image: ghcr.io/thomasteoh/smtp-router:latest
-    container_name: smtp-router
+    build: .
     restart: unless-stopped
-    userns_mode: keep-id:uid=10001,gid=10001
-    command: ["serve", "-config", "/opt/smtp-router/config.json", "-addr", ":52150", "-smtp-addr", ":52151", "-db", "/opt/smtp-router-data/smtp-router.db"]
+    # The user that owns ./config and ./data on the host.
+    # With rootless Podman, also set: userns_mode: keep-id
+    user: "${PUID:-1000}:${PGID:-1000}"
     environment:
-      SMTP_ROUTER_ADMIN_TOKEN: ${SMTP_ROUTER_ADMIN_TOKEN}
-      SMTP_ROUTER_DEFAULT_DAY: ${SMTP_ROUTER_DEFAULT_DAY}
-      SMTP_ROUTER_DEFAULT_MONTH: ${SMTP_ROUTER_DEFAULT_MONTH}
+      SMTP_ROUTER_ADMIN_TOKEN: ${SMTP_ROUTER_ADMIN_TOKEN:?set this in .env}
     volumes:
-      # Config dir is writable so admin mutations (add-provider/account/client,
-      # add-rule) can persist via Config.Save back to config.json. :Z relabels
-      # the bind mount for the container's SELinux context (container_t can
-      # write container_file_t; without :Z the usr_t context denies writes).
-      - /opt/smtp-router:/opt/smtp-router:rw,Z
-      - smtp-router-data:/opt/smtp-router-data:Z
-    extra_hosts:
-      # OIDC discovery + token verification hit auth.harmonicr.com, which
-      # resolves to the host public IP (hairpin-blocked from the bridge). Route
-      # it through caddy-tls on the shared network instead.
-      - "auth.harmonicr.com:10.89.2.193"
-    networks:
-      - zitadel
+      # Mount the directory rather than the file: the router replaces
+      # config.json when an admin changes something. :Z is for SELinux hosts
+      # and has no effect elsewhere.
+      - ./config:/config:Z
+      - ./data:/data:Z
     ports:
-      # HTTP API (52150) — host Caddy proxies smtp.harmonicr.com ->
-      # 127.0.0.1:52150 (the published host port; the host netns cannot reach
-      # the bridge container IP).
-      # SMTP relay (52151) — downstream apps reach it by container name on the
-      # zitadel network; external apps reach it via the published host port.
-      - "52150:52150"
-      - "52151:52151"
+      # HTTP. Put a reverse proxy with TLS in front of it.
+      - "127.0.0.1:8080:8080"
+      # SMTP. Client keys cross this port unencrypted unless you add
+      # -smtp-tls-cert and -smtp-tls-key to the command.
+      - "127.0.0.1:2525:2525"
     healthcheck:
-      # The runtime is scratch (no shell/wget), so exec the binary's health
-      # subcommand directly against the mounted DB.
-      test: ["CMD", "/smtp-router", "health", "-db", "/opt/smtp-router-data/smtp-router.db"]
+      test: ["CMD", "/smtp-router", "health", "-url", "http://127.0.0.1:8080/readyz"]
       interval: 30s
       timeout: 5s
       retries: 3
-
-networks:
-  zitadel:
-    external: true
-
-volumes:
-  smtp-router-data:
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]

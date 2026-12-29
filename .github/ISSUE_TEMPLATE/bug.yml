@@ -1,0 +1,28 @@
+name: Bug report
+description: Something doesn't work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: For a security problem, follow SECURITY.md instead of opening an issue. Remove keys, tokens and real addresses from anything you paste.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `smtp-router version`, or the image tag
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations: { required: true }
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and configuration
+      render: text

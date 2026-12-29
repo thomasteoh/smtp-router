@@ -1,51 +1,40 @@
 {
+  "hostname": "mail.example.com",
+  "admin_token": "CHANGE-ME",
   "providers": [
     {
-      "name": "smtp-harmonicr",
+      "name": "primary",
       "type": "smtp",
-      "host": "smtp.example.com",
+      "host": "smtp.example.net",
       "port": 587,
       "auth": "user:password",
       "starttls": true
     },
     {
-      "name": "api-provider",
+      "name": "backup",
       "type": "api",
-      "url": "https://api.example.com/send",
-      "token": "provider-api-token",
-      "method": "POST"
+      "url": "https://api.example.net/send",
+      "token": "provider-api-token"
     }
   ],
   "accounts": {
-    "alerts@harmonicr.com": {
-      "from": "alerts@harmonicr.com",
-      "provider": "smtp-harmonicr",
+    "alerts@example.com": {
+      "from": "alerts@example.com",
+      "provider": "primary",
       "rate": { "day": 200, "month": 2000 }
     },
-    "noreply@harmonicr.com": {
-      "from": "noreply@harmonicr.com",
-      "provider": "api-provider",
-      "rate": { "day": 100, "month": 500 }
-    },
-    "billing@harmonicr.com": {
-      "from": "billing@harmonicr.com",
+    "billing@example.com": {
+      "from": "billing@example.com",
       "allocation": [
-        { "name": "smtp-harmonicr", "weight": 3 },
-        { "name": "api-provider", "weight": 1 }
+        { "name": "primary", "weight": 3 },
+        { "name": "backup", "weight": 1 }
       ],
       "rate": { "day": 100, "month": 500 }
     }
   },
-  "allowlist": ["*@harmonicr.com"],
-  "denylist": ["spam@harmonicr.com"],
-  "clients": {
-    "billing-service": {
-      "name": "billing-service",
-      "key": "sha256-of-client-key",
-      "note": "generated via admin add-client",
-      "allowed_from": ["alerts@harmonicr.com"]
-    }
-  },
+  "allowlist": ["*@example.com"],
+  "denylist": ["spam@example.com"],
+  "clients": {},
   "webhooks": [
     {
       "url": "https://hooks.example.com/email",
@@ -53,23 +42,14 @@
       "secret": "webhook-hmac-secret"
     }
   ],
-  "oidc": {
-    "issuer": "https://auth.harmonicr.com",
-    "client_id": "smtp-router-oidc-client",
-    "client_secret": "oidc-client-secret",
-    "scopes": ["openid", "profile", "email", "urn:zitadel:iam:org:projects:roles"],
-    "admin_role": "mail-admin",
-    "redirect_url": "https://smtp.harmonicr.com/callback"
-  },
-  "admin_token": "admin-bearer-token",
   "default_rate": { "day": 200, "month": 2000 },
+  "retention_days": 0,
   "queue": {
     "enabled": false,
     "workers": 4,
     "batch": 8,
     "max_size": 0,
     "max_retries": 3,
-    "retry_base": 30,
-    "db_path": "/opt/smtp-router-data/smtp-router-queue.db"
+    "retry_base": 30
   }
 }

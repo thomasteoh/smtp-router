@@ -1,16 +1,17 @@
-# Go
+# Build output
+/smtp-router
 *.exe
 *.test
 *.out
-/email-router
-coverage.out
 
-# Runtime artifacts
-*.db
-*.db-shm
-*.db-wal
-config.local.json
-
-# Secrets
+# Local configuration and data, which hold credentials and mail metadata
+/config.json
+/config/
+/data/
 .env
 *.env
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.db.queue*
